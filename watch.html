@@ -253,7 +253,7 @@ async function render(supabase) {
           : '') +
         '<div id="customWrap" style="display:' + (showCustom ? 'block' : 'none') + ';">' +
           '<label>Entry file: a path in this repo, or the full URL of a prototype hosted elsewhere</label>' +
-          '<input id="srcInput" style="width:360px" placeholder="e.g. prototypes/Demo/index.html or https://…" value="' + escapeHtml(protoSrc) + '">' +
+          '<input id="srcInput" style="width:360px" placeholder="e.g. prototypes/demo/index.html or https://…" value="' + escapeHtml(protoSrc) + '">' +
           ' <button id="useCustomBtn" class="ghost">Use this prototype</button>' +
           '<div id="srcError" class="src-error" role="alert"></div>' +
         '</div>' +
@@ -401,7 +401,7 @@ async function render(supabase) {
   const useCustomBtn = document.getElementById('useCustomBtn');
   useCustomBtn.addEventListener('click', async function () {
     const p = srcInput.value.trim();
-    if (!p) { showSrcError('Type the path of a prototype first, e.g. prototypes/Demo/index.html, or paste a full https:// URL.'); return; }
+    if (!p) { showSrcError('Type the path of a prototype first, e.g. prototypes/demo/index.html, or paste a full https:// URL.'); return; }
     if (/^[a-z]+:/i.test(p) && !/^https?:\/\//i.test(p)) { showSrcError('Only http:// and https:// URLs work.'); return; }
     if (!isExternal(p)) {
       // Same-origin file: check it actually exists before sending the tester
