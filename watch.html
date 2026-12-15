@@ -11,6 +11,7 @@
 <body>
 <div class="wrap" id="app"></div>
 
+<script src="./tracker.js"></script>
 <script type="module">
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './supabase-config.js';
@@ -103,8 +104,15 @@ function resolveHref(p) {
   if (p.startsWith('/')) return location.origin + p;
   return p;
 }
+function isExternal(p) {
+  if (!/^https?:\/\//i.test(p || '')) return false;
+  try { return new URL(p).origin !== location.origin; } catch (e) { return false; }
+}
+function trackerSnippet() {
+  return '<script src="' + new URL('tracker.js', location.href).href + '"></' + 'script>';
+}
 function fromRow(r) {
-  return { _id: r.id, type: r.type, screenId: r.screen_id, x: r.x, y: r.y, hit: r.hit, target: r.target, t: r.t };
+  return { _id: r.id, type: r.type, screenId: r.screen_id, x: r.x, y: r.y, hit: r.hit, target: r.target, sel: r.sel || '', t: r.t };
 }
 
 // Lists subfolders of /prototypes in this repo via the GitHub API (works for
@@ -178,10 +186,37 @@ async function init() {
     })
     .subscribe();
 
+  // Live state from the tester (see tracker.js) - one channel for the
+  // dashboard's whole lifetime; each render() points `liveHandler` at its
+  // own mirror.
+  liveChannel = supabase.channel('live-' + sessionId, { config: { broadcast: { self: false } } });
+  liveChannel
+    .on('broadcast', { event: 'state' }, function (m) { if (liveHandler) liveHandler(m.payload); })
+    .subscribe(function (status) { if (status === 'SUBSCRIBED') requestTesterState(); });
+
   render(supabase);
 }
 
+let liveChannel = null;
+let liveHandler = null;
+// Asks the tester's page for everything that differs from a freshly loaded
+// page - after the mirror (re)loads, it starts from scratch. Debounced: a
+// burst of loads (navigation + replays) only needs one answer.
+let stateRequestTimer = null;
+function requestTesterState() {
+  clearTimeout(stateRequestTimer);
+  stateRequestTimer = setTimeout(function () {
+    if (liveChannel) liveChannel.send({ type: 'broadcast', event: 'state-request', payload: {} });
+  }, 150);
+}
+
 let currentChannel = null;
+let trackerProbe = null;
+// Set when the organizer picks a different prototype: once the dashboard
+// has replayed the session so far (which leaves the mirror on the last
+// screen the tester was on, possibly in the OLD prototype), jump the mirror
+// to the new prototype's entry page - the tester's page just did the same.
+let mirrorToNewPrototype = false;
 let manualSize = false;
 let showTapOnTester = false;
 
@@ -190,6 +225,7 @@ let showTapOnTester = false;
 // reload, both pick it up) and rebuilds the dashboard against it.
 async function switchPrototype(supabase, newSrc) {
   protoSrc = newSrc;
+  mirrorToNewPrototype = true;
   syncUrl();
   try { await supabase.from('sessions').update({ src: newSrc }).eq('id', sessionId); } catch (e) {}
   render(supabase);
@@ -216,9 +252,10 @@ async function render(supabase) {
           ? '<div><label>Choose prototype</label><select id="srcSelect" style="width:220px">' + optionsHtml + '</select></div>'
           : '') +
         '<div id="customWrap" style="display:' + (showCustom ? 'block' : 'none') + ';">' +
-          '<label>Entry file (path in this repo)</label>' +
-          '<input id="srcInput" style="width:260px" placeholder="prototypes/demo/index.html" value="' + escapeHtml(protoSrc) + '">' +
+          '<label>Entry file: a path in this repo, or the full URL of a prototype hosted elsewhere</label>' +
+          '<input id="srcInput" style="width:360px" placeholder="e.g. prototypes/Demo/index.html or https://…" value="' + escapeHtml(protoSrc) + '">' +
           ' <button id="useCustomBtn" class="ghost">Use this prototype</button>' +
+          '<div id="srcError" class="src-error" role="alert"></div>' +
         '</div>' +
         '<button class="ghost" id="restartBtn">Restart tester&rsquo;s prototype</button>' +
       '</div>' +
@@ -226,6 +263,11 @@ async function render(supabase) {
         '<input type="checkbox" id="showTapChk"' + (showTapOnTester ? ' checked' : '') + '> Show tap indicator on the tester\'s own screen' +
       '</label>' +
       '<p class="footer-note" style="margin-top:10px;text-align:left;">Choosing a prototype here applies immediately - the tester link doesn\'t need to change.</p>' +
+      '<div id="externalNote" class="external-note" style="display:' + (isExternal(protoSrc) ? 'block' : 'none') + ';">' +
+        '<b>Prototype hosted elsewhere:</b> add this line to <i>every</i> page of it (before <code>&lt;/body&gt;</code>), or taps and scrolls won\'t be recorded:' +
+        '<div class="link-row" style="margin-top:6px;"><input readonly id="trackerSnippet" value="' + escapeHtml(trackerSnippet()) + '"><button class="copy-btn ghost" data-copy="trackerSnippet">Copy</button></div>' +
+        '<div id="trackerStatus" class="tracker-status"></div>' +
+      '</div>' +
     '</div>' +
 
     '<div class="panel">' +
@@ -347,9 +389,31 @@ async function render(supabase) {
       }
     });
   }
-  document.getElementById('useCustomBtn').addEventListener('click', function () {
-    const p = document.getElementById('srcInput').value.trim();
-    if (p) switchPrototype(supabase, p);
+  const srcInput = document.getElementById('srcInput');
+  const srcError = document.getElementById('srcError');
+  function showSrcError(text) {
+    srcError.textContent = text;
+    srcInput.classList.toggle('invalid', !!text);
+    if (text) srcInput.focus();
+  }
+  srcInput.addEventListener('input', function () { showSrcError(''); });
+  srcInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') useCustomBtn.click(); });
+  const useCustomBtn = document.getElementById('useCustomBtn');
+  useCustomBtn.addEventListener('click', async function () {
+    const p = srcInput.value.trim();
+    if (!p) { showSrcError('Type the path of a prototype first, e.g. prototypes/Demo/index.html, or paste a full https:// URL.'); return; }
+    if (/^[a-z]+:/i.test(p) && !/^https?:\/\//i.test(p)) { showSrcError('Only http:// and https:// URLs work.'); return; }
+    if (!isExternal(p)) {
+      // Same-origin file: check it actually exists before sending the tester
+      // to it. Paths are case-sensitive on GitHub Pages ("demo" ≠ "Demo").
+      useCustomBtn.disabled = true;
+      let ok = false;
+      try { ok = (await fetch(resolveHref(p), { method: 'HEAD', cache: 'no-store' })).ok; } catch (e) {}
+      useCustomBtn.disabled = false;
+      if (!ok) { showSrcError('No file at "' + p + '". Check the spelling - upper and lower case matter.'); return; }
+    }
+    showSrcError('');
+    switchPrototype(supabase, p);
   });
   document.getElementById('showTapChk').addEventListener('change', function () {
     showTapOnTester = this.checked;
@@ -390,6 +454,7 @@ async function render(supabase) {
 
   let mirrorCurrent = null;
   let mirrorReady = false;
+  let mirrorLoadStartedAt = 0;
   let pendingReplays = [];
 
   mirrorFrame.addEventListener('load', function () {
@@ -397,8 +462,10 @@ async function render(supabase) {
     const queue = pendingReplays;
     pendingReplays = [];
     queue.forEach(function (pt) {
-      if (pt.kind === 'scroll') doScroll(mirrorFrame, pt.x, pt.y, pt.sel); else doReplayClick(mirrorFrame, pt.x, pt.y);
+      if (pt.kind === 'scroll') doScroll(mirrorFrame, pt.x, pt.y, pt.sel); else doReplayClick(mirrorFrame, pt.x, pt.y, pt.sel);
     });
+    reapplyLiveState();
+    requestTesterState();
   });
 
   // Generic replay helpers - work against any iframe, not just the live
@@ -410,39 +477,112 @@ async function render(supabase) {
   // product list, a modal body, etc.) - without it, this would only ever
   // scroll the top-level page, which is a no-op for prototypes that scroll
   // an inner container instead of the document itself.
+  //
+  // The actual replay logic lives in tracker.js. A same-origin frame is
+  // driven directly; a prototype hosted elsewhere can only be reached by
+  // postMessage, handled by its own copy of tracker.js.
+  function sameOriginWin(targetFrame) {
+    try { return targetFrame.contentDocument ? targetFrame.contentWindow : null; } catch (e) { return null; }
+  }
+  function postReplay(targetFrame, data) {
+    data.__uxlt = 1;
+    try { targetFrame.contentWindow.postMessage(data, '*'); } catch (e) {}
+  }
   function doScroll(targetFrame, x, y, sel) {
-    try {
-      if (sel) {
-        const doc = targetFrame.contentDocument;
-        const el = doc && doc.querySelector(sel);
-        if (el) { el.scrollLeft = x; el.scrollTop = y; return; }
-      }
-      targetFrame.contentWindow.scrollTo(x, y);
-    } catch (e) {}
+    const win = sameOriginWin(targetFrame);
+    if (win) window.__uxlt.replayScroll(win, x, y, sel);
+    else postReplay(targetFrame, { cmd: 'scroll', x: x, y: y, sel: sel || '' });
   }
 
-  function doReplayClick(targetFrame, x, y) {
-    let doc;
-    try { doc = targetFrame.contentDocument; } catch (e) { doc = null; }
-    if (!doc) return;
-    try {
-      const cx = x * W, cy = y * H;
-      const el = doc.elementFromPoint(cx, cy);
-      if (!el) return;
-      const win = targetFrame.contentWindow;
-      const base = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, view: win };
-      ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (type) {
-        let evt;
-        try {
-          evt = type.indexOf('pointer') === 0
-            ? new win.PointerEvent(type, Object.assign({}, base, { pointerType: 'touch', isPrimary: true }))
-            : new win.MouseEvent(type, base);
-        } catch (e) {
-          try { evt = new MouseEvent(type, base); } catch (e2) { evt = null; }
-        }
-        if (evt) el.dispatchEvent(evt);
-      });
-    } catch (e) {}
+  function doReplayClick(targetFrame, x, y, sel) {
+    const win = sameOriginWin(targetFrame);
+    if (win) window.__uxlt.replayClick(win, x, y, sel);
+    else postReplay(targetFrame, { cmd: 'click', x: x, y: y, sel: sel || '' });
+  }
+
+  // ---------- live state ----------
+  // Latest value of every state attribute/form value the tester reported,
+  // per page. Applied as it arrives, and re-applied after anything that can
+  // knock the mirror off it: a replayed tap (a toggle replayed on top of an
+  // already-applied state would flip it back) or a mirror reload.
+  const liveState = {}; // page -> Map(key -> change)
+  function applyToMirror(msg) {
+    if (!mirrorReady) return; // applied on load from the cache
+    const win = sameOriginWin(mirrorFrame);
+    if (win) window.__uxlt.applyState(win, msg);
+    else postReplay(mirrorFrame, { cmd: 'state', msg: msg });
+  }
+  function reapplyLiveState() {
+    Object.keys(liveState).forEach(function (page) {
+      // applyState ignores pages other than the one the mirror shows
+      applyToMirror({ page: page, changes: Array.from(liveState[page].values()) });
+    });
+  }
+  let reapplyTimer = null;
+  function reapplyLiveStateSoon() {
+    clearTimeout(reapplyTimer);
+    reapplyTimer = setTimeout(reapplyLiveState, 120);
+  }
+  // Path (no origin, hash or synthetic suffix) of the page the mirror shows.
+  function mirrorPage() {
+    if (!mirrorCurrent) return '';
+    const base = mirrorCurrent.split('~~')[0].split('#')[0];
+    try { return new URL(resolveHref(base), location.href).pathname; } catch (e) { return ''; }
+  }
+  liveHandler = function (msg) {
+    if (!msg || !msg.page || !Array.isArray(msg.changes)) return;
+    if (msg.reset) {
+      // The tester's page just loaded fresh: forget its old state, and if the
+      // mirror shows that page (and isn't already loading it), reload it so
+      // it starts from the same fresh state.
+      delete liveState[msg.page];
+      if (mirrorPage() === msg.page && Date.now() - mirrorLoadStartedAt > 1500) reloadMirrorPage();
+      return;
+    }
+    const map = liveState[msg.page] || (liveState[msg.page] = new Map());
+    msg.changes.forEach(function (c) { map.set(c[0] + '\u0000' + c[1] + c[2], c); });
+    applyToMirror(msg);
+  };
+
+  // For a prototype hosted elsewhere, load a hidden copy of its entry page
+  // and wait for its tracker.js to say hello. Not the mirror itself: the
+  // mirror follows the tester, so it can still be showing an earlier
+  // prototype's screen. No hello within a few seconds = nothing will be
+  // recorded from the tester either, so say so.
+  function setTrackerStatus(ok) {
+    const el = document.getElementById('trackerStatus');
+    if (!el) return;
+    el.className = 'tracker-status ' + (ok ? 'ok' : 'missing');
+    el.textContent = ok
+      ? '✓ tracker.js found on this prototype.'
+      : '⚠ tracker.js not found on this prototype (or the site doesn\'t allow being embedded), so nothing will be recorded. Add the line above and reload.';
+  }
+  if (trackerProbe) { trackerProbe.cleanup(); trackerProbe = null; }
+  if (isExternal(protoSrc)) {
+    const probe = document.createElement('iframe');
+    probe.setAttribute('aria-hidden', 'true');
+    probe.tabIndex = -1;
+    probe.style.cssText = 'position:absolute;left:-10000px;top:0;width:' + W + 'px;height:' + H + 'px;visibility:hidden;';
+    let timer = null;
+    function onMsg(e) {
+      if (e.source === probe.contentWindow && e.data && e.data.__uxlt && e.data.kind === 'hello') {
+        setTrackerStatus(true);
+        cleanup();
+      }
+    }
+    function cleanup() {
+      clearTimeout(timer);
+      window.removeEventListener('message', onMsg);
+      probe.remove();
+    }
+    window.addEventListener('message', onMsg);
+    probe.addEventListener('load', function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () { setTrackerStatus(false); cleanup(); }, 4000);
+    });
+    probe.src = resolveHref(protoSrc);
+    document.body.appendChild(probe);
+    trackerProbe = { cleanup: cleanup };
   }
 
   // Replays a recorded sequence of taps/scrolls into a freshly-loaded iframe,
@@ -454,7 +594,7 @@ async function render(supabase) {
       if (i >= recipe.length) return;
       const item = recipe[i++];
       if (item.kind === 'scroll') doScroll(targetFrame, item.x, item.y, item.sel);
-      else doReplayClick(targetFrame, item.x, item.y);
+      else doReplayClick(targetFrame, item.x, item.y, item.sel);
       setTimeout(step, 40);
     }
     step();
@@ -465,8 +605,9 @@ async function render(supabase) {
   // navigation (e.g. a single-page prototype that toggles screens via JS),
   // so the mirror's own script re-creates the same state change the tester
   // sees.
-  function replayTap(x, y) {
-    if (mirrorReady) doReplayClick(mirrorFrame, x, y); else pendingReplays.push({ x: x, y: y });
+  function replayTap(x, y, sel) {
+    if (mirrorReady) { doReplayClick(mirrorFrame, x, y, sel); reapplyLiveStateSoon(); }
+    else pendingReplays.push({ x: x, y: y, sel: sel });
   }
 
   function replayScroll(x, y, sel) {
@@ -497,6 +638,7 @@ async function render(supabase) {
 
     mirrorReady = false;
     pendingReplays = [];
+    mirrorLoadStartedAt = Date.now();
     mirrorFrame.src = resolveHref(screenId);
     return true;
   }
@@ -510,8 +652,21 @@ async function render(supabase) {
     pendingReplays = [];
     if (!protoSrc) return;
     const bust = protoSrc.indexOf('?') >= 0 ? '&' : '?';
+    mirrorLoadStartedAt = Date.now();
     mirrorFrame.src = resolveHref(protoSrc) + bust + '_r=' + Date.now();
     mirrorCurrent = protoSrc;
+  }
+
+  // Reloads whatever real page the mirror shows (dropping any JS state it
+  // had built up), e.g. because the tester's copy of it just reloaded.
+  function reloadMirrorPage() {
+    const base = (mirrorCurrent || protoSrc || '').split('~~')[0].split('#state:')[0];
+    if (!base) return;
+    mirrorReady = false;
+    pendingReplays = [];
+    mirrorLoadStartedAt = Date.now();
+    const href = resolveHref(base);
+    mirrorFrame.src = href + (href.indexOf('?') >= 0 ? '&' : '?') + '_r=' + Date.now();
   }
 
   if (protoSrc) showMirror(protoSrc);
@@ -573,6 +728,20 @@ async function render(supabase) {
 
   let seen = {};
   let allEvents = [];
+  // Newest scroll time applied to the mirror per scrolled element. Each
+  // event is its own insert, so two close together can arrive in the
+  // wrong order - an older position must not overwrite a newer one.
+  let lastScrollT = {};
+  // Same problem for screens and taps: a tap on screen A and the move to
+  // screen B it caused are saved milliseconds apart and can arrive B-first,
+  // and the late tap would then drag the mirror back to A. Anything older
+  // than the newest event already applied still counts for the heatmap and
+  // stats, but doesn't move the mirror.
+  let mirrorT = 0;
+  // Events from before the tester's page last loaded fresh (a reload or
+  // restart) describe a page state that's gone - they still count for the
+  // heatmap and stats, but aren't replayed into the mirror.
+  let replayFromT = 0;
   // Ordered log of every tap/scroll so far this session, plus a snapshot of
   // that log at the moment each screen was first reached - used to
   // reconstruct screens that have no real URL (single-page JS state).
@@ -680,18 +849,23 @@ async function render(supabase) {
         stateRecipes[e.screenId] = interactionsSoFar.slice();
       }
 
+      const lateForMirror = e.t < mirrorT || e.t < replayFromT;
+      if (!lateForMirror) mirrorT = e.t;
+
       let navigated = false;
       if (e.screenId) {
         ensureCell(e.screenId);
-        navigated = showMirror(e.screenId);
+        if (!lateForMirror) navigated = showMirror(e.screenId);
       }
       if (e.type === 'tap' && typeof e.x === 'number') {
-        if (!navigated) replayTap(e.x, e.y);
-        showRipple(e.x, e.y);
-        interactionsSoFar.push({ kind: 'tap', x: e.x, y: e.y });
+        if (!navigated && !lateForMirror) { replayTap(e.x, e.y, e.sel); showRipple(e.x, e.y); }
+        interactionsSoFar.push({ kind: 'tap', x: e.x, y: e.y, sel: e.sel });
       }
       if (e.type === 'scroll' && typeof e.x === 'number') {
-        if (!navigated) replayScroll(e.x, e.y, e.target);
+        const key = (e.target || '') + '@' + (e.screenId || '').split('~~')[0];
+        const stale = lastScrollT[key] && e.t < lastScrollT[key];
+        if (!stale) lastScrollT[key] = e.t;
+        if (!navigated && !stale) replayScroll(e.x, e.y, e.target);
         interactionsSoFar.push({ kind: 'scroll', x: e.x, y: e.y, sel: e.target });
       }
     });
@@ -707,7 +881,10 @@ async function render(supabase) {
       .order('t', { ascending: true });
     if (error) { waitingMsg.textContent = 'Could not load session data.'; return; }
     allEvents = (data || []).map(fromRow);
+    const loads = allEvents.filter(function (e) { return e.type === 'nav' && e.target === 'load'; });
+    if (loads.length) replayFromT = loads[loads.length - 1].t;
     handleEvents();
+    if (mirrorToNewPrototype) { mirrorToNewPrototype = false; resetMirror(); }
   }
   loadInitial();
 

@@ -1,0 +1,93 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>State Test</title>
+<style>
+  body{font-family:-apple-system,sans-serif;margin:0;padding:24px 20px;color:#1d1d1f;}
+  h2{margin:0 0 6px;} p{color:#6e6e76;font-size:0.85rem;margin:0 0 18px;}
+  h3{font-size:0.8rem;text-transform:uppercase;letter-spacing:.04em;color:#6e6e76;margin:22px 0 8px;}
+  .row{display:flex;align-items:center;justify-content:space-between;padding:10px 0;}
+  .switch{width:52px;height:30px;border-radius:15px;border:0;background:#d1d1d6;position:relative;transition:background .2s;}
+  .switch::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:transform .2s;}
+  .switch.on{background:#34c759;} .switch.on::after{transform:translateX(22px);}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;}
+  .chip{padding:8px 14px;border-radius:999px;border:1px solid #c7c7cc;background:#fff;font-size:0.85rem;}
+  .chip.selected{background:#5b5bd6;border-color:#5b5bd6;color:#fff;}
+  #count{font-size:0.85rem;color:#5b5bd6;margin-top:8px;}
+  input[type=text]{width:100%;box-sizing:border-box;padding:12px;border:1px solid #c7c7cc;border-radius:10px;font-size:1rem;}
+  input[type=range]{width:100%;}
+  .carousel{overflow:hidden;border-radius:14px;touch-action:pan-y;}
+  .track{display:flex;transition:transform .3s ease;}
+  .slide{flex:0 0 100%;height:140px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:1.4rem;font-weight:700;}
+  .dots{display:flex;gap:6px;justify-content:center;margin-top:8px;}
+  .dot{width:8px;height:8px;border-radius:50%;background:#d1d1d6;} .dot.active{background:#5b5bd6;}
+</style>
+</head>
+<body>
+<h2>State test</h2>
+<p>Toggles, chips, form fields and a swipe carousel (moved with transform, no scrolling) for checking that state mirrors correctly. Includes tracker.js.</p>
+
+<h3>Toggles</h3>
+<div class="row"><span>Notifications</span><button class="switch" id="sw1" role="switch" aria-checked="false" aria-label="Notifications"></button></div>
+<div class="row"><label for="cb1">Vegetarian only</label><input type="checkbox" id="cb1"></div>
+
+<h3>Filter chips</h3>
+<div class="chips" id="chips">
+  <button class="chip">Gluten free</button><button class="chip">Vegan</button><button class="chip">Halal</button>
+  <button class="chip">Lactose free</button><button class="chip">Nut free</button>
+</div>
+<div id="count">0 selected</div>
+
+<h3>Form</h3>
+<input type="text" id="name" placeholder="Type something">
+<div class="row"><span>Distance</span><span id="kmLabel">5 km</span></div>
+<input type="range" id="km" min="1" max="20" value="5">
+
+<h3>Carousel (swipe)</h3>
+<div class="carousel" id="carousel">
+  <div class="track" id="track">
+    <div class="slide" style="background:#5b5bd6">Slide 1</div>
+    <div class="slide" style="background:#ff8a00">Slide 2</div>
+    <div class="slide" style="background:#34c759">Slide 3</div>
+    <div class="slide" style="background:#ff3b30">Slide 4</div>
+  </div>
+</div>
+<div class="dots" id="dots"><span class="dot active"></span><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+
+<script>
+  var sw = document.getElementById('sw1');
+  sw.addEventListener('click', function () {
+    var on = sw.classList.toggle('on');
+    sw.setAttribute('aria-checked', String(on));
+  });
+  var chips = document.querySelectorAll('.chip'), count = document.getElementById('count');
+  chips.forEach(function (c) {
+    c.addEventListener('click', function () {
+      c.classList.toggle('selected');
+      count.textContent = document.querySelectorAll('.chip.selected').length + ' selected';
+    });
+  });
+  var km = document.getElementById('km'), kmLabel = document.getElementById('kmLabel');
+  km.addEventListener('input', function () { kmLabel.textContent = km.value + ' km'; });
+
+  // Swipe carousel: pointer drag moves the track with transform.
+  var track = document.getElementById('track'), car = document.getElementById('carousel');
+  var dots = document.querySelectorAll('.dot'), idx = 0, startX = null;
+  function go(i) {
+    idx = Math.max(0, Math.min(dots.length - 1, i));
+    track.style.transform = 'translateX(' + (-100 * idx) + '%)';
+    dots.forEach(function (d, j) { d.classList.toggle('active', j === idx); });
+  }
+  car.addEventListener('pointerdown', function (e) { startX = e.clientX; });
+  car.addEventListener('pointerup', function (e) {
+    if (startX === null) return;
+    var dx = e.clientX - startX; startX = null;
+    if (Math.abs(dx) > 30) go(idx + (dx < 0 ? 1 : -1));
+  });
+  window.goToSlide = go; // for testing
+</script>
+<script src="../../tracker.js"></script>
+</body>
+</html>

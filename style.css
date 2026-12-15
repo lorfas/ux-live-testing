@@ -65,3 +65,14 @@ button.ghost{background:var(--accent-soft); color:var(--accent);}
   position:absolute; top:0; left:0; right:0; z-index:20;
   background:rgba(0,0,0,0.72); color:#fff; font-size:0.8rem; text-align:center; padding:10px 14px;
 }
+
+/* Prototype field: validation and hosted-elsewhere notes */
+.src-error{color:#c62828;font-size:0.8rem;margin-top:6px;min-height:0;}
+.src-error:empty{display:none;}
+input.invalid{border-color:#c62828 !important;outline-color:#c62828;}
+.external-note{margin-top:12px;padding:10px 12px;border-radius:10px;background:#f6f6fb;font-size:0.8rem;line-height:1.4;}
+.external-note code{font-size:0.78rem;}
+.tracker-status{margin-top:6px;font-weight:600;}
+.tracker-status:empty{display:none;}
+.tracker-status.ok{color:#2e7d32;}
+.tracker-status.missing{color:#b26a00;}
