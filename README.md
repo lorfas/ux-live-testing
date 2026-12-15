@@ -3,7 +3,7 @@ follow html prototypes with live heatmaps
 
 ## Prototypes
 
-- **In this repo:** put each one in its own folder under `prototypes/` and enter its path on the dashboard, e.g. `prototypes/Demo/index.html` (upper and lower case matter). No changes to the prototype are needed.
+- **In this repo:** put each one in its own folder under `prototypes/` and enter its path on the dashboard, e.g. `prototypes/demo/index.html` (upper and lower case matter). No changes to the prototype are needed.
 - **Hosted anywhere else** (another GitHub Pages repo, Netlify, ...): paste its full `https://` URL on the dashboard, and add this line to **every page** of the prototype, before `</body>`:
 
   ```html
