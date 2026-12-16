@@ -76,3 +76,29 @@ input.invalid{border-color:#c62828 !important;outline-color:#c62828;}
 .tracker-status:empty{display:none;}
 .tracker-status.ok{color:#2e7d32;}
 .tracker-status.missing{color:#b26a00;}
+
+/* Session name, participant lock and history */
+.session-name{margin:10px 0 16px;display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;}
+.session-name label{display:block;font-size:0.78rem;color:var(--muted);margin-bottom:4px;}
+.session-name label .muted{font-weight:400;}
+.session-name input{width:200px;max-width:100%;font-size:0.95rem;}
+.session-name .grow{flex:1 1 280px;}
+.session-name .grow input{width:min(460px,100%);}
+.history-group{margin-bottom:18px;}
+.history-group h3{font-size:0.95rem;margin:0 0 6px;}
+.history-group h3 .muted{font-weight:400;font-size:0.8rem;color:var(--muted);margin-left:6px;}
+.history-actions{display:flex;gap:12px;align-items:center;}
+.link-btn{background:none;border:0;padding:0;color:var(--accent);font:inherit;cursor:pointer;text-decoration:underline;}
+.tester-row{margin:4px 0 12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+.tester-status{font-size:0.82rem;color:var(--muted);}
+.tester-status.joined{color:var(--good);font-weight:600;}
+.history-wrap{overflow-x:auto;}
+table.history{border-collapse:collapse;width:100%;font-size:0.83rem;white-space:nowrap;}
+table.history th{text-align:left;color:var(--muted);font-weight:600;padding:6px 10px;border-bottom:1px solid var(--border);}
+table.history td{padding:7px 10px;border-bottom:1px solid var(--border);}
+table.history tr.current td{background:var(--accent-soft);}
+table.history .muted{color:var(--muted);}
+
+/* Zip download progress */
+.zip-msg{font-size:0.8rem;color:var(--muted);flex-basis:100%;}
+span.zip-msg{flex-basis:auto;margin-left:4px;}
