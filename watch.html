@@ -16,6 +16,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './supabase-config.js';
 import { genCode, escapeHtml, basename } from './shared.js';
+import JSZip from 'https://esm.sh/jszip@3.10.1';
 
 const app = document.getElementById('app');
 const params = new URLSearchParams(location.search);
@@ -28,6 +29,9 @@ let rippleSize = Number(params.get('rs')) || 34;
 let rippleColor = params.get('rc') || '#ff4040';
 let rippleDuration = Number(params.get('rd')) || 800;
 let showQr = params.get('qr') === '1';
+// export=1: this page was opened in a hidden frame by "Download project"
+// only to draw this session's heatmaps - no side effects, no live channels.
+const exportMode = params.get('export') === '1';
 let cachedProtoList = null;
 
 function hexToRgb(hex) {
@@ -38,16 +42,13 @@ function hexToRgb(hex) {
   return [(num >> 16) & 255, (num >> 8) & 255, num & 255].join(',');
 }
 
-// Generic "save this as a file" helper, shared by the PNG and CSV exports.
+// Generic "save this as a file" helper, shared by the PNG, zip and CSV exports.
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url; a.download = filename;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
-}
-function downloadCanvasAsPng(canvas, filename) {
-  canvas.toBlob(function (blob) { if (blob) downloadBlob(blob, filename); }, 'image/png');
 }
 
 // Human-readable label for a screen id, including the two synthetic
@@ -69,6 +70,7 @@ function syncUrl() {
   const u = new URL(location.href);
   u.searchParams.set('session', sessionId);
   u.searchParams.delete('src');
+  u.searchParams.delete('project');
   u.searchParams.set('w', W);
   u.searchParams.set('h', H);
   u.searchParams.set('rs', rippleSize);
@@ -148,7 +150,7 @@ async function init() {
     app.innerHTML = '<div class="panel"><h1>Could not connect</h1><p>Check supabase-config.js has real values.</p></div>';
     return;
   }
-  await supabase.from('sessions').upsert({ id: sessionId, status: 'active' });
+  if (!exportMode) await supabase.from('sessions').upsert({ id: sessionId, status: 'active' });
 
   // The sessions row is the one source of truth for which prototype is
   // being tested - it's what makes the tester link reusable even after you
@@ -161,7 +163,29 @@ async function init() {
   // mirror's aspect ratio matches theirs instead of an arbitrary guess -
   // unless the width/height have been set manually via Apply.
   try {
-    const { data } = await supabase.from('sessions').select('w,h,src,show_tap').eq('id', sessionId).single();
+    let res = await supabase.from('sessions').select('w,h,src,show_tap,tester_id,label,project,participant').eq('id', sessionId).single();
+    if (res.error && /project|participant/.test(res.error.message || '')) {
+      // Database doesn't have the project/participant columns yet.
+      nameColumns = false;
+      res = await supabase.from('sessions').select('w,h,src,show_tap,tester_id,label').eq('id', sessionId).single();
+    }
+    if (res.error && /tester_id|label/.test(res.error.message || '')) {
+      // Database not updated yet: no participant lock or session names.
+      sessionColumns = false;
+      res = await supabase.from('sessions').select('w,h,src,show_tap').eq('id', sessionId).single();
+    }
+    const data = res.data;
+    if (data) {
+      testerId = data.tester_id || null; sessionLabel = data.label || '';
+      sessionProject = data.project || ''; sessionParticipant = data.participant || '';
+    }
+    // "Start new session" carries the project over to the new session.
+    const carriedProject = new URLSearchParams(location.search).get('project');
+    if (nameColumns && sessionColumns && carriedProject && !sessionProject) {
+      sessionProject = carriedProject;
+      if (!sessionLabel) sessionLabel = autoName(sessionProject, sessionParticipant);
+      await supabase.from('sessions').update({ project: sessionProject, label: sessionLabel || null }).eq('id', sessionId);
+    }
     if (data && data.w && data.h && !manualSize) { W = data.w; H = data.h; }
     if (data && data.src) {
       protoSrc = data.src;
@@ -171,7 +195,7 @@ async function init() {
     if (data) showTapOnTester = !!data.show_tap;
   } catch (e) {}
 
-  supabase
+  if (!exportMode) supabase
     .channel('session-' + sessionId)
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'sessions', filter: 'id=eq.' + sessionId }, function (payload) {
       const w = payload.new && payload.new.w;
@@ -182,6 +206,21 @@ async function init() {
       if (w && h && !manualSize && (w !== W || h !== H)) { W = w; H = h; changed = true; }
       if (s && s !== protoSrc) { protoSrc = s; changed = true; }
       if (st !== showTapOnTester) { showTapOnTester = st; changed = true; }
+      // Participant joining/leaving and the session name only touch their
+      // own bits of the page - no full re-render.
+      if (payload.new && 'tester_id' in payload.new) { testerId = payload.new.tester_id || null; updateTesterStatus(); }
+      if (payload.new && 'label' in payload.new && (payload.new.label || '') !== sessionLabel) {
+        sessionLabel = payload.new.label || '';
+        const li = document.getElementById('sessionLabel');
+        if (li && document.activeElement !== li) li.value = sessionLabel;
+      }
+      [['project', 'sessionProject'], ['participant', 'sessionParticipant']].forEach(function (pair) {
+        if (!payload.new || !(pair[0] in payload.new)) return;
+        const v = payload.new[pair[0]] || '';
+        if (pair[0] === 'project') sessionProject = v; else sessionParticipant = v;
+        const el = document.getElementById(pair[1]);
+        if (el && document.activeElement !== el) el.value = v;
+      });
       if (changed) render(supabase);
     })
     .subscribe();
@@ -189,10 +228,12 @@ async function init() {
   // Live state from the tester (see tracker.js) - one channel for the
   // dashboard's whole lifetime; each render() points `liveHandler` at its
   // own mirror.
-  liveChannel = supabase.channel('live-' + sessionId, { config: { broadcast: { self: false } } });
-  liveChannel
-    .on('broadcast', { event: 'state' }, function (m) { if (liveHandler) liveHandler(m.payload); })
-    .subscribe(function (status) { if (status === 'SUBSCRIBED') requestTesterState(); });
+  if (!exportMode) {
+    liveChannel = supabase.channel('live-' + sessionId, { config: { broadcast: { self: false } } });
+    liveChannel
+      .on('broadcast', { event: 'state' }, function (m) { if (liveHandler) liveHandler(m.payload); })
+      .subscribe(function (status) { if (status === 'SUBSCRIBED') requestTesterState(); });
+  }
 
   render(supabase);
 }
@@ -219,6 +260,267 @@ let trackerProbe = null;
 let mirrorToNewPrototype = false;
 let manualSize = false;
 let showTapOnTester = false;
+let testerId = null;
+let sessionLabel = '';
+let sessionProject = '';
+let sessionParticipant = '';
+// false when the database doesn't have the tester_id/label columns yet
+let sessionColumns = true;
+// false when the database doesn't have the project/participant columns yet
+let nameColumns = true;
+
+// The name a session gets from its project and participant, until someone
+// renames it by hand.
+function autoName(project, participant) {
+  return [project, participant].filter(Boolean).join(' – ');
+}
+
+// Sessions opened in this browser, for the "only mine" history filter.
+const MY_SESSIONS_KEY = 'uxlt-my-sessions';
+function mySessions() {
+  try { return JSON.parse(localStorage.getItem(MY_SESSIONS_KEY) || '[]'); } catch (e) { return []; }
+}
+(function rememberThisSession() {
+  if (exportMode) return;
+  const list = mySessions().filter(function (id) { return id !== sessionId; });
+  list.unshift(sessionId);
+  try { localStorage.setItem(MY_SESSIONS_KEY, JSON.stringify(list.slice(0, 500))); } catch (e) {}
+})();
+
+function updateTesterStatus() {
+  const el = document.getElementById('testerStatus');
+  const btn = document.getElementById('releaseBtn');
+  if (!el) return;
+  if (!sessionColumns) {
+    el.textContent = 'One-participant lock is off: the database needs the tester_id column (see README).';
+    el.className = 'tester-status';
+    btn.style.display = 'none';
+  } else if (testerId) {
+    el.textContent = '● A participant has joined. This session is locked to their device; anyone else opening the tester link is turned away.';
+    el.className = 'tester-status joined';
+    btn.style.display = 'inline-block';
+  } else {
+    el.textContent = 'No participant yet. The first person to open the tester link gets this session.';
+    el.className = 'tester-status';
+    btn.style.display = 'none';
+  }
+}
+
+// Human-readable prototype name for the history list.
+function prototypeName(src) {
+  if (!src) return '—';
+  const m = /^prototypes\/([^/]+)\//.exec(src);
+  if (m) return m[1];
+  try { const u = new URL(src); return u.host + u.pathname.replace(/\/index\.html$/, '/'); } catch (e) { return src; }
+}
+
+function safeFileName(s) {
+  return String(s || '').replace(/[\/\\:*?"<>|#~]+/g, '-').replace(/\s+/g, ' ').trim().replace(/^[.-]+|[.-]+$/g, '').slice(0, 80);
+}
+function csvRows(meta, events, header) {
+  const rows = header ? [['session', 'project', 'participant', 'session_name', 'type', 'screen', 'screen_id', 'x', 'y', 'hit', 'target', 'element', 't', 'time']] : [];
+  events.forEach(function (e) {
+    rows.push([meta.id, meta.project || '', meta.participant || '', meta.label || '', e.type,
+      e.screenId ? describeScreen(e.screenId) : '', e.screenId, e.x, e.y, e.hit, e.target,
+      e.sel ? String(e.sel).split('@')[0] : '', e.t, e.t ? new Date(e.t).toISOString() : '']);
+  });
+  return rows;
+}
+function csvText(rows) {
+  return rows.map(function (r) {
+    return r.map(function (v) {
+      if (v === null || v === undefined) return '';
+      const s = String(v);
+      return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    }).join(',');
+  }).join('\n');
+}
+
+// Every session of the current project in one zip: a folder per
+// participant with each screen's heatmap PNG and that session's raw data,
+// plus all-events.csv with everything together. Each session is drawn by
+// loading its own dashboard in a hidden frame (export=1) and taking the
+// screenshots there.
+async function downloadProjectZip(supabase) {
+  const btn = document.getElementById('projectZipBtn');
+  const msg = document.getElementById('projectZipMsg');
+  const say = function (t) { if (msg) msg.textContent = t; };
+  const project = sessionProject.trim();
+  if (!project) { say('Fill in Project first.'); return; }
+  btn.disabled = true;
+  say('Finding sessions…');
+  try {
+    const pattern = project.replace(/([\\%_])/g, '\\$1');
+    const { data, error } = await supabase.from('sessions')
+      .select('id,created_at,label,participant,project,all:events(count)').ilike('project', pattern)
+      .order('created_at', { ascending: true });
+    if (error) throw error;
+    const sessions = (data || []).filter(function (r) { return r.all && r.all[0] && r.all[0].count > 0; });
+    if (!sessions.length) { say('No sessions with data in this project yet.'); btn.disabled = false; return; }
+
+    // Folder names: the participant; a participant with several sessions
+    // gets a subfolder per session.
+    const perParticipant = {};
+    sessions.forEach(function (r) { const k = (r.participant || '').toLowerCase(); perParticipant[k] = (perParticipant[k] || 0) + 1; });
+    const zip = new JSZip();
+    const root = zip.folder(safeFileName(project) || 'project');
+    const allRows = [];
+    let failed = 0;
+    for (let i = 0; i < sessions.length; i++) {
+      const r = sessions[i];
+      say('Drawing session ' + (i + 1) + ' of ' + sessions.length + ' (' + (r.participant || r.label || r.id) + ')…');
+      const sessionName = safeFileName(r.label || r.id) + ' (' + r.id + ')';
+      let path;
+      if (!r.participant) path = sessionName;
+      else if (perParticipant[r.participant.toLowerCase()] > 1) path = safeFileName(r.participant) + '/' + sessionName;
+      else path = safeFileName(r.participant);
+      const folder = root.folder(path);
+      try {
+        const result = await renderSessionInFrame(r.id);
+        result.files.forEach(function (f) { folder.file(f.name, f.blob); });
+        const rows = csvRows({ id: r.id, project: r.project, participant: r.participant, label: r.label }, result.events.map(function (e) { return e; }), true);
+        folder.file('events.csv', csvText(rows));
+        allRows.push.apply(allRows, rows.slice(allRows.length ? 1 : 0));
+      } catch (e) {
+        console.warn('Could not draw session', r.id, e);
+        failed++;
+        folder.file('NOT-EXPORTED.txt', 'This session could not be drawn: ' + (e && e.message ? e.message : e) + '\nOpen it from Past sessions and use "Download all heatmaps (zip)" instead.');
+      }
+    }
+    root.file('all-events.csv', csvText(allRows));
+    say('Making the zip…');
+    downloadBlob(await zip.generateAsync({ type: 'blob' }), (safeFileName(project) || 'project') + '.zip');
+    say(sessions.length + ' session' + (sessions.length === 1 ? '' : 's') + ' exported' + (failed ? ', ' + failed + ' could not be drawn (see NOT-EXPORTED.txt)' : '') + '.');
+  } catch (e) {
+    console.warn(e);
+    say('Could not make the zip.');
+  }
+  btn.disabled = false;
+}
+
+function renderSessionInFrame(id) {
+  return new Promise(function (resolve, reject) {
+    const f = document.createElement('iframe');
+    f.setAttribute('aria-hidden', 'true');
+    f.tabIndex = -1;
+    f.style.cssText = 'position:fixed;left:-12000px;top:0;width:1200px;height:2000px;border:0;visibility:hidden;';
+    const u = new URL(location.href);
+    u.search = '';
+    u.searchParams.set('session', id);
+    u.searchParams.set('export', '1');
+    f.src = u.toString();
+    let done = false;
+    const finish = function (fn, v) { if (done) return; done = true; clearTimeout(timer); setTimeout(function () { f.remove(); }, 0); fn(v); };
+    const timer = setTimeout(function () { finish(reject, new Error('timed out')); }, 90000);
+    f.addEventListener('load', function () {
+      const started = Date.now();
+      (function waitForHook() {
+        if (done) return;
+        const hook = f.contentWindow && f.contentWindow.__uxltExport;
+        if (hook) { hook().then(function (res) { finish(resolve, res); }, function (e) { finish(reject, e); }); return; }
+        if (Date.now() - started > 30000) { finish(reject, new Error('dashboard did not load')); return; }
+        setTimeout(waitForHook, 250);
+      })();
+    });
+    document.body.appendChild(f);
+  });
+}
+
+function sessionWatchLink(id) {
+  const u = new URL(location.href);
+  u.search = '';
+  u.searchParams.set('session', id);
+  return u.toString();
+}
+
+async function loadHistory(supabase) {
+  const box = document.getElementById('historyList');
+  if (!box) return;
+  const cols = 'id,created_at,src' + (sessionColumns ? ',label' : '') + (nameColumns && sessionColumns ? ',project,participant' : '') +
+    ',all:events(count),taps:events(count)';
+  const { data, error } = await supabase.from('sessions').select(cols).eq('taps.type', 'tap')
+    .order('created_at', { ascending: false }).limit(300);
+  if (error) { box.textContent = 'Could not load past sessions.'; return; }
+  const mineOnly = document.getElementById('mineOnly').checked;
+  const mine = new Set(mySessions());
+  const count = function (r, k) { return (r[k] && r[k][0] && r[k][0].count) || 0; };
+  // Opening the dashboard creates a session straight away, so hide the ones
+  // where nothing was ever recorded.
+  const rows = (data || []).filter(function (r) {
+    if (r.id !== sessionId && count(r, 'all') === 0) return false;
+    return !mineOnly || mine.has(r.id);
+  });
+  if (!rows.length) { box.textContent = mineOnly ? 'No sessions with data opened in this browser yet.' : 'No sessions with data yet.'; return; }
+  historyRows = {};
+  rows.forEach(function (r) { historyRows[r.id] = r; });
+
+  // One table per prototype (the one with the newest session first), and
+  // inside it the sessions listed by participant, newest first for each.
+  // Grouped case-insensitively: prototypes/demo and prototypes/Demo are the
+  // same folder on a Mac.
+  const groups = new Map();
+  rows.forEach(function (r) {
+    const name = r.src ? prototypeName(r.src) : 'No prototype recorded';
+    const key = name.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { name: name, list: [] });
+    groups.get(key).list.push(r);
+  });
+  const byParticipant = function (a, b) {
+    const pa = (a.participant || '').toLowerCase(), pb = (b.participant || '').toLowerCase();
+    if (pa !== pb) {
+      if (!pa) return 1;
+      if (!pb) return -1;
+      return pa.localeCompare(pb, undefined, { numeric: true });
+    }
+    return a.created_at < b.created_at ? 1 : -1;
+  };
+  const canRename = sessionColumns;
+  box.innerHTML = Array.from(groups.values()).map(function (group) {
+    const list = group.list.slice().sort(byParticipant);
+    return '<div class="history-group"><h3>' + escapeHtml(group.name) +
+      ' <span class="muted">' + list.length + (list.length === 1 ? ' session' : ' sessions') + '</span></h3>' +
+      '<div class="history-wrap"><table class="history"><thead><tr>' +
+      (nameColumns ? '<th>Participant</th>' : '') + '<th>Name</th><th>Started</th><th>Taps</th><th>Code</th><th></th></tr></thead><tbody>' +
+      list.map(function (r) {
+        const here = r.id === sessionId;
+        const when = new Date(r.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+        return '<tr' + (here ? ' class="current"' : '') + '>' +
+          (nameColumns ? '<td>' + (r.participant ? escapeHtml(r.participant) : '<span class="muted">—</span>') + '</td>' : '') +
+          '<td>' + (r.label ? escapeHtml(r.label) : '<span class="muted">Unnamed</span>') + '</td>' +
+          '<td>' + escapeHtml(when) + '</td>' +
+          '<td>' + count(r, 'taps') + '</td>' +
+          '<td><code>' + escapeHtml(r.id) + '</code></td>' +
+          '<td class="history-actions">' +
+            (canRename ? '<button class="link-btn" data-rename="' + escapeHtml(r.id) + '">Rename</button>' : '') +
+            (here ? '<span class="muted">This session</span>'
+              : '<a href="' + escapeHtml(sessionWatchLink(r.id)) + '" target="_blank" rel="noopener">Open ↗</a>') +
+          '</td>' +
+          '</tr>';
+      }).join('') + '</tbody></table></div></div>';
+  }).join('') +
+    '<p class="footer-note" style="text-align:left;margin-top:8px;">Open shows the session\'s dashboard in a new tab, with its heatmaps, stats and CSV export. Sessions where nothing was recorded are hidden.</p>';
+
+  box.querySelectorAll('[data-rename]').forEach(function (btn) {
+    btn.addEventListener('click', function () { renameSession(supabase, btn.dataset.rename); });
+  });
+}
+let historyRows = {};
+
+async function renameSession(supabase, id) {
+  const r = historyRows[id] || {};
+  const current = id === sessionId ? sessionLabel : (r.label || '');
+  const v = prompt('New name for session ' + id + ':', current || autoName(r.project, r.participant));
+  if (v === null) return;
+  const name = v.trim();
+  const res = await supabase.from('sessions').update({ label: name || null }).eq('id', id);
+  if (res.error) { alert('Could not rename the session.'); console.warn(res.error); return; }
+  if (id === sessionId) {
+    sessionLabel = name;
+    const li = document.getElementById('sessionLabel');
+    if (li) li.value = name;
+  }
+  loadHistory(supabase);
+}
 
 // Changes which prototype this session points to: persists it to the
 // sessions row (so the tester's already-shared link, and this dashboard on
@@ -244,6 +546,19 @@ async function render(supabase) {
   app.innerHTML =
     '<h1>Tap Heatmap &mdash; Live Session</h1>' +
     '<div class="sub">Session code: <b>' + sessionId + '</b></div>' +
+    (sessionColumns
+      ? '<div class="session-name">' +
+          (nameColumns
+            ? '<div><label for="sessionProject">Project</label><input id="sessionProject" maxlength="80" placeholder="e.g. Dietary filters" value="' + escapeHtml(sessionProject) + '"></div>' +
+              '<div><label for="sessionParticipant">Participant</label><input id="sessionParticipant" maxlength="80" placeholder="e.g. Participant 3" value="' + escapeHtml(sessionParticipant) + '"></div>' +
+              '<div><button class="ghost" id="projectZipBtn" title="Every session of this project: heatmap PNGs and raw data, one folder per participant">Download project (zip)</button></div>'
+            : '') +
+          '<div class="grow"><label for="sessionLabel">Session name' + (nameColumns ? ' <span class="muted">(filled in from project and participant; edit to rename)</span>' : '') + '</label>' +
+            '<input id="sessionLabel" maxlength="120" placeholder="' + (nameColumns ? 'Project – Participant' : 'Name this session, e.g. Participant 3 – dietary filters') + '" value="' + escapeHtml(sessionLabel) + '"></div>' +
+          '<span id="labelSaved" class="copied"></span>' +
+          '<div id="projectZipMsg" class="zip-msg"></div>' +
+        '</div>'
+      : '') +
 
     '<div class="panel">' +
       '<h2>Prototype</h2>' +
@@ -259,9 +574,6 @@ async function render(supabase) {
         '</div>' +
         '<button class="ghost" id="restartBtn">Restart tester&rsquo;s prototype</button>' +
       '</div>' +
-      '<label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.85rem;">' +
-        '<input type="checkbox" id="showTapChk"' + (showTapOnTester ? ' checked' : '') + '> Show tap indicator on the tester\'s own screen' +
-      '</label>' +
       '<p class="footer-note" style="margin-top:10px;text-align:left;">Choosing a prototype here applies immediately - the tester link doesn\'t need to change.</p>' +
       '<div id="externalNote" class="external-note" style="display:' + (isExternal(protoSrc) ? 'block' : 'none') + ';">' +
         '<b>Prototype hosted elsewhere:</b> add this line to <i>every</i> page of it (before <code>&lt;/body&gt;</code>), or taps and scrolls won\'t be recorded:' +
@@ -274,6 +586,7 @@ async function render(supabase) {
       '<h2>Links</h2>' +
       '<div class="link-row"><label>Tester link</label><input readonly id="playUrl" value="' + playLink() + '"><button class="copy-btn" data-copy="playUrl">Copy</button></div>' +
       '<div class="link-row"><label>Watch link</label><input readonly id="watchUrl" value="' + watchLink() + '"><button class="copy-btn ghost" data-copy="watchUrl">Copy</button></div>' +
+      '<div class="tester-row"><span id="testerStatus" class="tester-status"></span> <button class="ghost" id="releaseBtn" style="display:none;">Let someone else join</button></div>' +
       '<button class="ghost" id="newSessionBtn">Start new session</button>' +
       '<button class="ghost" id="qrToggleBtn">' + (showQr ? 'Hide QR code' : 'Show QR code') + '</button>' +
       '<span id="copyMsg" class="copied"></span>' +
@@ -284,7 +597,10 @@ async function render(supabase) {
     '</div>' +
 
     '<div class="panel">' +
-      '<h2>Mirror &amp; indicator settings</h2>' +
+      '<h2>Mirror &amp; tap indicator</h2>' +
+      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:0.85rem;">' +
+        '<input type="checkbox" id="showTapChk"' + (showTapOnTester ? ' checked' : '') + '> Also show the tap indicator on the tester\'s own screen' +
+      '</label>' +
       '<div class="setup-form">' +
         '<div><label>Mirror width</label><input id="wInput" style="width:70px" value="' + W + '"></div>' +
         '<div><label>Mirror height</label><input id="hInput" style="width:70px" value="' + H + '"></div>' +
@@ -293,7 +609,7 @@ async function render(supabase) {
         '<div><label>Indicator permanence (<span id="rdVal">' + rippleDuration + '</span>ms)</label><input id="rdInput" type="range" min="200" max="4000" step="100" style="width:140px" value="' + rippleDuration + '"></div>' +
         '<button id="applyBtn">Apply</button>' +
       '</div>' +
-      '<p class="footer-note" style="margin-top:10px;text-align:left;">Purely visual, on your side only - mirror width/height auto-match the tester\'s device once they connect; only change these to override that.</p>' +
+      '<p class="footer-note" style="margin-top:10px;text-align:left;">Size, color and permanence are on your side only. Mirror width/height auto-match the tester\'s device once they connect; only change these to override that.</p>' +
     '</div>' +
 
     '<div class="layout">' +
@@ -318,7 +634,16 @@ async function render(supabase) {
       '<h2>Heatmap report</h2>' +
       '<p class="footer-note" style="margin:0 0 10px;text-align:left;"><span style="color:#ff2d2d;">&#9679;</span> taps &nbsp; <span style="color:#3385ff;">&#9679;</span> scroll position (whole-page scroll only)</p>' +
       '<button class="ghost" id="exportCsvBtn" style="margin-bottom:14px;">Export raw data (CSV)</button>' +
+      '<button class="ghost" id="sessionZipBtn" style="margin-bottom:14px;">Download all heatmaps (zip)</button>' +
+      '<span id="sessionZipMsg" class="zip-msg"></span>' +
       '<div class="report-grid" id="reportGrid"></div>' +
+    '</div>' +
+
+    '<div class="panel">' +
+      '<h2>Past sessions</h2>' +
+      '<label style="display:flex;align-items:center;gap:8px;font-size:0.85rem;margin-bottom:10px;"><input type="checkbox" id="mineOnly"' + (localStorage.getItem('uxlt-mine-only') === '1' ? ' checked' : '') + '> Only sessions opened in this browser</label>' +
+      '<button class="ghost" id="historyRefresh" style="margin-bottom:10px;">Refresh</button>' +
+      '<div id="historyList">Loading&hellip;</div>' +
     '</div>' +
 
     '<p class="footer-note">This session\'s data is stored under session code ' + sessionId + '.</p>';
@@ -334,11 +659,20 @@ async function render(supabase) {
       setTimeout(function () { msg.textContent = ''; }, 1500);
     });
   });
-  document.getElementById('newSessionBtn').addEventListener('click', function () {
+  document.getElementById('newSessionBtn').addEventListener('click', async function () {
+    // Pick a code no earlier session has used, so a new session can never
+    // land on top of an old one's data. (This session stays in Past sessions.)
+    let code = genCode();
+    for (let i = 0; i < 5; i++) {
+      const { data } = await supabase.from('sessions').select('id').eq('id', code);
+      if (!data || !data.length) break;
+      code = genCode();
+    }
     const u = new URL(location.href);
     u.search = '';
-    u.searchParams.set('session', genCode());
+    u.searchParams.set('session', code);
     if (protoSrc) u.searchParams.set('src', protoSrc);
+    if (sessionProject) u.searchParams.set('project', sessionProject);
     u.searchParams.set('w', W);
     u.searchParams.set('h', H);
     location.href = u.toString();
@@ -350,6 +684,84 @@ async function render(supabase) {
     resetMirror();
   });
   document.getElementById('exportCsvBtn').addEventListener('click', function () { exportCsv(); });
+  document.getElementById('sessionZipBtn').addEventListener('click', async function () {
+    const btn = this, msg = document.getElementById('sessionZipMsg');
+    btn.disabled = true; msg.textContent = 'Preparing…';
+    try {
+      const zip = new JSZip();
+      const folder = zip.folder(safeFileName(sessionLabel || sessionId));
+      const files = await captureReport();
+      files.forEach(function (f) { folder.file(f.name, f.blob); });
+      folder.file('events.csv', buildCsv());
+      downloadBlob(await zip.generateAsync({ type: 'blob' }), safeFileName(sessionLabel || ('session-' + sessionId)) + '.zip');
+      msg.textContent = '';
+    } catch (e) { console.warn(e); msg.textContent = 'Could not make the zip.'; }
+    btn.disabled = false;
+  });
+  const projectZipBtn = document.getElementById('projectZipBtn');
+  if (projectZipBtn) projectZipBtn.addEventListener('click', function () { downloadProjectZip(supabase); });
+
+  updateTesterStatus();
+  document.getElementById('releaseBtn').addEventListener('click', function () {
+    if (!confirm('Let someone else join this session?\n\nThe current participant\'s screen will stop and they\'ll see a "handed to another participant" message. Their taps so far stay in this session.')) return;
+    supabase.from('sessions').update({ tester_id: null }).eq('id', sessionId).then(function (res) {
+      if (res.error) { console.warn(res.error); return; }
+      testerId = null;
+      updateTesterStatus();
+    });
+  });
+
+  const labelInput = document.getElementById('sessionLabel');
+  if (labelInput) {
+    const saveLabel = function () {
+      const v = labelInput.value.trim();
+      if (v === sessionLabel) return;
+      sessionLabel = v;
+      supabase.from('sessions').update({ label: v || null }).eq('id', sessionId).then(function (res) {
+        const msg = document.getElementById('labelSaved');
+        if (res.error) { console.warn(res.error); if (msg) msg.textContent = 'Not saved'; return; }
+        if (msg) { msg.textContent = 'Saved'; setTimeout(function () { msg.textContent = ''; }, 1500); }
+        loadHistory(supabase);
+      });
+    };
+    labelInput.addEventListener('change', saveLabel);
+    labelInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') labelInput.blur(); });
+  }
+
+  // Project and participant: saved on their own, and the session name
+  // follows them as long as nobody renamed the session by hand.
+  ['sessionProject', 'sessionParticipant'].forEach(function (fieldId) {
+    const input = document.getElementById(fieldId);
+    if (!input) return;
+    input.addEventListener('change', function () {
+      const v = input.value.trim();
+      const oldAuto = autoName(sessionProject, sessionParticipant);
+      const followsAuto = !sessionLabel || sessionLabel === oldAuto;
+      const patch = {};
+      if (fieldId === 'sessionProject') { if (v === sessionProject) return; sessionProject = v; patch.project = v || null; }
+      else { if (v === sessionParticipant) return; sessionParticipant = v; patch.participant = v || null; }
+      if (followsAuto) {
+        sessionLabel = autoName(sessionProject, sessionParticipant);
+        patch.label = sessionLabel || null;
+        if (labelInput) labelInput.value = sessionLabel;
+      }
+      supabase.from('sessions').update(patch).eq('id', sessionId).then(function (res) {
+        const msg = document.getElementById('labelSaved');
+        if (res.error) { console.warn(res.error); if (msg) msg.textContent = 'Not saved'; return; }
+        if (msg) { msg.textContent = 'Saved'; setTimeout(function () { msg.textContent = ''; }, 1500); }
+        loadHistory(supabase);
+      });
+    });
+    input.addEventListener('keydown', function (e) { if (e.key === 'Enter') input.blur(); });
+  });
+
+  const mineOnly = document.getElementById('mineOnly');
+  mineOnly.addEventListener('change', function () {
+    try { localStorage.setItem('uxlt-mine-only', mineOnly.checked ? '1' : '0'); } catch (e) {}
+    loadHistory(supabase);
+  });
+  document.getElementById('historyRefresh').addEventListener('click', function () { loadHistory(supabase); });
+  if (!exportMode) loadHistory(supabase);
 
   const qrToggleBtn = document.getElementById('qrToggleBtn');
   const qrWrap = document.getElementById('qrWrap');
@@ -705,14 +1117,15 @@ async function render(supabase) {
       '<button class="ghost dl-png-btn" style="margin-top:6px;font-size:0.72rem;padding:4px 10px;">Download PNG</button>';
     reportGrid.appendChild(cell);
     const iframeEl = cell.querySelector('iframe');
-    const rec = { el: cell, canvas: cell.querySelector('canvas'), count: cell.querySelector('.count'), scrollCount: cell.querySelector('.scrollcount') };
+    const rec = { el: cell, canvas: cell.querySelector('canvas'), count: cell.querySelector('.count'), scrollCount: cell.querySelector('.scrollcount'), loaded: false };
     reportCells[screenId] = rec;
+    iframeEl.addEventListener('load', function () { rec.loaded = true; });
 
     cell.querySelector('.dl-png-btn').addEventListener('click', function () {
       if (!window.html2canvas) return;
       const safeName = describeScreen(screenId).replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '').toLowerCase();
-      window.html2canvas(cell.querySelector('.thumb-wrap'), { useCORS: true, backgroundColor: '#fff' })
-        .then(function (canvas) { downloadCanvasAsPng(canvas, (safeName || 'screen') + '-heatmap.png'); })
+      captureCell(screenId)
+        .then(function (blob) { downloadBlob(blob, (safeName || 'screen') + '-heatmap.png'); })
         .catch(function () {});
     });
 
@@ -748,58 +1161,115 @@ async function render(supabase) {
   let interactionsSoFar = [];
   let stateRecipes = {};
 
+  // Raw data, one row per event. Session, project and participant are on
+  // every row so files from several sessions can be pasted together.
+  function buildCsv() {
+    return csvText(csvRows({ id: sessionId, project: sessionProject, participant: sessionParticipant, label: sessionLabel }, allEvents, true));
+  }
   function exportCsv() {
-    const rows = [['type', 'screen_id', 'x', 'y', 'hit', 'target', 't']];
-    allEvents.forEach(function (e) {
-      rows.push([e.type, e.screenId, e.x, e.y, e.hit, e.target, e.t]);
+    downloadBlob(new Blob([buildCsv()], { type: 'text/csv' }), safeFileName(sessionLabel || ('session-' + sessionId)) + '.csv');
+  }
+
+  // One PNG per screen in the report: the screen at the tester's device
+  // size (2x for sharpness) with the heatmap on top. The screen is drawn
+  // from the thumbnail's own page - html2canvas can't see into a scaled
+  // iframe from outside. Prototypes hosted elsewhere can't be read at all
+  // (browser rule), so theirs get the heatmap on white.
+  async function captureCell(screenId) {
+    const rec = reportCells[screenId];
+    const scale = 2;
+    const out = document.createElement('canvas');
+    out.width = Math.round(W * scale); out.height = Math.round(H * scale);
+    const ctx = out.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, out.width, out.height);
+    const iframeEl = rec.el.querySelector('iframe');
+    let doc = null;
+    try { doc = iframeEl.contentDocument; } catch (e) {}
+    if (doc && doc.documentElement && window.html2canvas) {
+      try {
+        const win = iframeEl.contentWindow;
+        const shot = await window.html2canvas(doc.documentElement, {
+          useCORS: true, logging: false, scale: scale, backgroundColor: '#fff',
+          x: win.scrollX, y: win.scrollY, width: W, height: H, windowWidth: W, windowHeight: H
+        });
+        ctx.drawImage(shot, 0, 0, out.width, out.height);
+      } catch (e) { console.warn('Could not draw screen', screenId, e); }
+    }
+    const heat = document.createElement('canvas');
+    heat.width = out.width; heat.height = out.height;
+    drawHeatmap(heat, screenId, out.width / THUMB_W);
+    ctx.drawImage(heat, 0, 0);
+    return new Promise(function (resolve, reject) {
+      out.toBlob(function (b) { if (b) resolve(b); else reject(new Error('empty PNG')); }, 'image/png');
     });
-    const csv = rows.map(function (r) {
-      return r.map(function (v) {
-        if (v === null || v === undefined) return '';
-        const s = String(v);
-        return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-      }).join(',');
-    }).join('\n');
-    downloadBlob(new Blob([csv], { type: 'text/csv' }), 'session-' + sessionId + '.csv');
+  }
+  async function captureReport() {
+    const files = [];
+    const ids = Object.keys(reportCells);
+    for (let i = 0; i < ids.length; i++) {
+      const name = String(i + 1).padStart(2, '0') + '-' + (safeFileName(describeScreen(ids[i]).replace(/\.html?\b/i, '')) || 'screen') + '.png';
+      try { files.push({ name: name, blob: await captureCell(ids[i]) }); } catch (e) { console.warn('Could not capture', ids[i], e); }
+    }
+    return files;
+  }
+  // Waits until every screen in the report has loaded and had its taps
+  // replayed (single-page states), so the screenshots show the right state.
+  async function whenReportSettled() {
+    const started = Date.now();
+    while (Date.now() - started < 20000) {
+      const recs = Object.keys(reportCells).map(function (k) { return reportCells[k]; });
+      if (recs.every(function (r) { return r.loaded; })) break;
+      await new Promise(function (r) { setTimeout(r, 300); });
+    }
+    const longest = Object.keys(stateRecipes).reduce(function (m, k) { return Math.max(m, stateRecipes[k].length); }, 0);
+    await new Promise(function (r) { setTimeout(r, Math.min(8000, 1200 + longest * 45)); });
+  }
+
+  // Draws one screen's taps (red) and whole-page scroll positions (blue)
+  // onto a transparent canvas of any size; k scales the dot size from the
+  // 160px thumbnail.
+  function drawHeatmap(canvas, screenId, k) {
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const taps = allEvents.filter(function (e) { return e.type === 'tap' && e.screenId === screenId && typeof e.x === 'number'; });
+    // Only whole-page scroll (no recorded target selector) has a
+    // meaningful position on this screen's viewport - an inner
+    // container's scrollLeft/scrollTop are in that container's own
+    // coordinate space, not the screen's, so they'd plot in the wrong
+    // place here. Values are raw scroll pixels (not 0..1 fractions like
+    // taps), clamped into the same viewport-fraction space so a scroll
+    // that went past one screen's height still shows at the bottom edge
+    // rather than being lost.
+    const scrolls = allEvents.filter(function (e) { return e.type === 'scroll' && e.screenId === screenId && typeof e.x === 'number' && !e.target; });
+    ctx.globalCompositeOperation = 'lighter';
+    scrolls.forEach(function (s) {
+      const fx = Math.max(0, Math.min(1, s.x / W)), fy = Math.max(0, Math.min(1, s.y / H));
+      const px = fx * canvas.width, py = fy * canvas.height, r = 12 * k;
+      const grad = ctx.createRadialGradient(px, py, 0, px, py, r);
+      grad.addColorStop(0, 'rgba(51,133,255,0.35)');
+      grad.addColorStop(1, 'rgba(51,133,255,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill();
+    });
+    taps.forEach(function (t) {
+      const px = t.x * canvas.width, py = t.y * canvas.height, r = 16 * k;
+      const grad = ctx.createRadialGradient(px, py, 0, px, py, r);
+      grad.addColorStop(0, 'rgba(255,45,45,0.5)');
+      grad.addColorStop(1, 'rgba(255,45,45,0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill();
+    });
+    ctx.globalCompositeOperation = 'source-over';
+    return { taps: taps.length, scrolls: scrolls.length };
   }
 
   function redrawReport() {
     Object.keys(reportCells).forEach(function (screenId) {
       const rec = reportCells[screenId];
-      const canvas = rec.canvas;
-      const ctx = canvas.getContext('2d');
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      const taps = allEvents.filter(function (e) { return e.type === 'tap' && e.screenId === screenId && typeof e.x === 'number'; });
-      // Only whole-page scroll (no recorded target selector) has a
-      // meaningful position on THIS thumbnail's viewport - an inner
-      // container's scrollLeft/scrollTop are in that container's own
-      // coordinate space, not the screen's, so they'd plot in the wrong
-      // place here. Values are raw scroll pixels (not 0..1 fractions like
-      // taps), clamped into the same viewport-fraction space so a scroll
-      // that went past one screen's height still shows at the bottom edge
-      // rather than being lost.
-      const scrolls = allEvents.filter(function (e) { return e.type === 'scroll' && e.screenId === screenId && typeof e.x === 'number' && !e.target; });
-      rec.count.textContent = taps.length;
-      if (rec.scrollCount) rec.scrollCount.textContent = scrolls.length;
-      ctx.globalCompositeOperation = 'lighter';
-      scrolls.forEach(function (s) {
-        const fx = Math.max(0, Math.min(1, s.x / W)), fy = Math.max(0, Math.min(1, s.y / H));
-        const px = fx * canvas.width, py = fy * canvas.height;
-        const grad = ctx.createRadialGradient(px, py, 0, px, py, 12);
-        grad.addColorStop(0, 'rgba(51,133,255,0.35)');
-        grad.addColorStop(1, 'rgba(51,133,255,0)');
-        ctx.fillStyle = grad;
-        ctx.beginPath(); ctx.arc(px, py, 12, 0, Math.PI * 2); ctx.fill();
-      });
-      taps.forEach(function (t) {
-        const px = t.x * canvas.width, py = t.y * canvas.height;
-        const grad = ctx.createRadialGradient(px, py, 0, px, py, 16);
-        grad.addColorStop(0, 'rgba(255,45,45,0.5)');
-        grad.addColorStop(1, 'rgba(255,45,45,0)');
-        ctx.fillStyle = grad;
-        ctx.beginPath(); ctx.arc(px, py, 16, 0, Math.PI * 2); ctx.fill();
-      });
-      ctx.globalCompositeOperation = 'source-over';
+      const n = drawHeatmap(rec.canvas, screenId, 1);
+      rec.count.textContent = n.taps;
+      if (rec.scrollCount) rec.scrollCount.textContent = n.scrolls;
     });
   }
 
@@ -886,7 +1356,15 @@ async function render(supabase) {
     handleEvents();
     if (mirrorToNewPrototype) { mirrorToNewPrototype = false; resetMirror(); }
   }
-  loadInitial();
+  const initialLoad = loadInitial();
+  if (exportMode) {
+    window.__uxltExport = async function () {
+      await initialLoad;
+      await whenReportSettled();
+      return { files: await captureReport(), events: allEvents.slice() };
+    };
+    return;
+  }
 
   // Awaiting the removal matters: this render() can run more than once (an
   // Apply click, a device-size auto-adopt, a prototype change) and if a new
