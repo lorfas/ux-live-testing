@@ -153,6 +153,9 @@ body.shell #app{display:flex; flex-direction:column; height:100vh; max-width:non
 .prow{width:100%; text-align:left; background:transparent; color:var(--text); display:flex; justify-content:space-between; gap:8px; padding:7px 8px; margin:0; font-weight:500; border-radius:8px;}
 .prow:hover{background:var(--code-bg); opacity:1;}
 .prow.current{background:var(--accent-soft); color:var(--accent);}
+.pmain{display:flex; flex-direction:column; min-width:0;}
+.pproto{font-size:0.72rem; color:var(--muted); font-weight:400; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
+.prow.current .pproto{color:var(--accent);}
 .pname{overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
 .pmeta{font-size:0.75rem; color:var(--muted); white-space:nowrap; font-weight:400;}
 .prow.current .pmeta{color:var(--accent);}
