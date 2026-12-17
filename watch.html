@@ -73,6 +73,22 @@ function describeScreen(screenId) {
   return base;
 }
 
+// Which prototype a screen belongs to, read from its address (events don't
+// store the prototype, so this is how a session that switched prototypes
+// gets its heatmaps split): the folder under prototypes/ for ours, the
+// host and folder for an external one.
+function screenPrototype(screenId) {
+  const base = String(screenId).split('~~')[0].split('#')[0];
+  let path = base, host = '';
+  if (/^https?:\/\//i.test(base)) {
+    try { const u = new URL(base); path = u.pathname; if (u.origin !== location.origin) host = u.host; } catch (e) {}
+  }
+  const m = !host && /\/prototypes\/([^/]+)\//.exec(path);
+  if (m) { let n = m[1]; try { n = decodeURIComponent(n); } catch (e) {} return { key: 'p:' + n, name: n }; }
+  const dir = path.replace(/[^/]*$/, '');
+  return { key: host + dir, name: host + dir };
+}
+
 // The page URL only says which session (or project, for observers) this
 // is. The prototype lives in the sessions row (see switchPrototype()), so a
 // tester link keeps working even if you change prototype after sharing it.
@@ -809,15 +825,28 @@ function openReview(supabase, id) {
   renderSessionInFrame(id).then(function (res) {
     if (token !== reviewToken) return;
     panel.querySelector('#rvStats').innerHTML = statsHtml(res.events);
-    const grid = panel.querySelector('#rvGrid');
-    grid.innerHTML = res.files.length ? '' : '<p class="muted">No screens recorded.</p>';
+    const wrap = panel.querySelector('#rvGrid');
+    wrap.className = 'report-groups';
+    wrap.innerHTML = res.files.length ? '' : '<p class="muted">No screens recorded.</p>';
+    const groups = {};
+    const multi = new Set(res.files.map(function (f) { return f.group; })).size > 1;
+    if (multi) wrap.classList.add('multi');
     res.files.forEach(function (f) {
+      if (!groups[f.group]) {
+        const sec = document.createElement('section');
+        sec.className = 'proto-group';
+        sec.innerHTML = '<div class="proto-group-head"><span class="pop-label">Prototype</span> <b></b></div><div class="report-grid"></div>';
+        sec.querySelector('b').textContent = f.group || '';
+        wrap.appendChild(sec);
+        groups[f.group] = sec.querySelector('.report-grid');
+      }
+      const grid = groups[f.group];
       const url = URL.createObjectURL(f.blob);
       panel._urls.push(url);
       const cell = document.createElement('div');
       cell.className = 'report-cell';
       cell.innerHTML = '<img class="review-img" alt="" src="' + url + '"><div class="label"></div>';
-      cell.querySelector('.label').textContent = f.name.replace(/\.png$/, '').replace(/^\d+-/, '');
+      cell.querySelector('.label').textContent = f.name.replace(/^.*\//, '').replace(/\.png$/, '').replace(/^\d+-/, '');
       grid.appendChild(cell);
     });
     const meta = { id: r.id, project: r.project, participant: r.participant, label: r.label };
@@ -918,7 +947,7 @@ async function render(supabase) {
           '<button class="ghost" id="sessionZipBtn" title="Every screen as a PNG, plus the CSV">Download zip</button>' +
           '<span id="sessionZipMsg" class="zip-msg"></span>' +
         '</div>' +
-        '<div class="report-grid" id="reportGrid"></div>' +
+        '<div class="report-groups" id="reportGrid"></div>' +
         '<div class="review" id="reviewPanel" hidden></div>' +
       '</section>' +
     '</div>';
@@ -1016,6 +1045,10 @@ async function render(supabase) {
     Object.keys(reportCells).forEach(function (k) {
       const rec = reportCells[k];
       rec.el.style.order = String(heatLatestFirst ? -rec.idx : rec.idx);
+    });
+    Object.keys(reportGroups).forEach(function (k) {
+      const g = reportGroups[k];
+      g.el.style.order = String(heatLatestFirst ? -g.idx : g.idx);
     });
   }
   // (reportCells is declared further down, so only the label is set here.)
@@ -1347,7 +1380,26 @@ async function render(supabase) {
   // ---------- report grid (built dynamically per screen seen) ----------
   const reportGrid = document.getElementById('reportGrid');
   const reportCells = {};
+  const reportGroups = {};
   const THUMB_W = 160;
+
+  // One section per prototype, each with its own grid. The headings only
+  // show once the session has used more than one prototype.
+  function ensureGroup(screenId) {
+    const p = screenPrototype(screenId);
+    if (reportGroups[p.key]) return reportGroups[p.key];
+    const idx = Object.keys(reportGroups).length;
+    const el = document.createElement('section');
+    el.className = 'proto-group';
+    el.innerHTML = '<div class="proto-group-head"><span class="pop-label">Prototype</span> <b></b> <span class="muted small"></span></div><div class="report-grid"></div>';
+    el.querySelector('b').textContent = p.name;
+    el.style.order = String(heatLatestFirst ? -idx : idx);
+    reportGrid.appendChild(el);
+    const g = { el: el, idx: idx, name: p.name, grid: el.querySelector('.report-grid'), count: el.querySelector('.muted'), cells: 0, firstScreen: screenId };
+    reportGroups[p.key] = g;
+    reportGrid.classList.toggle('multi', idx > 0);
+    return g;
+  }
 
   function ensureCell(screenId) {
     if (reportCells[screenId]) return reportCells[screenId];
@@ -1358,8 +1410,12 @@ async function render(supabase) {
     // scroll-depth "page" within one) can't just be loaded directly - start
     // from the entry page instead, then replay the taps/scrolls that got
     // there the first time, once it's loaded.
+    const group = ensureGroup(screenId);
     const isSynthetic = screenId.indexOf('#state:') !== -1 || screenId.indexOf('~~scroll:') !== -1;
-    const initialSrc = isSynthetic ? resolveHref(protoSrc) : resolveHref(screenId);
+    // A state of an earlier prototype starts from where the participant
+    // entered that prototype, not from the one chosen now.
+    const entry = (protoSrc && screenPrototype(resolveHref(protoSrc)).key === screenPrototype(screenId).key) ? protoSrc : group.firstScreen.split('~~')[0].split('#state:')[0];
+    const initialSrc = isSynthetic ? resolveHref(entry) : resolveHref(screenId);
     cell.innerHTML =
       '<div class="thumb-wrap" style="width:' + THUMB_W + 'px;height:' + thumbH + 'px;">' +
         '<iframe src="' + initialSrc + '" style="width:' + W + 'px;height:' + H + 'px;transform:scale(' + (THUMB_W / W) + ');transform-origin:top left;"></iframe>' +
@@ -1369,9 +1425,11 @@ async function render(supabase) {
       '<button class="ghost dl-png-btn">PNG</button>';
     const idx = Object.keys(reportCells).length;
     cell.style.order = String(heatLatestFirst ? -idx : idx);
-    reportGrid.appendChild(cell);
+    group.grid.appendChild(cell);
+    group.cells++;
+    group.count.textContent = group.cells + (group.cells === 1 ? ' screen' : ' screens');
     const iframeEl = cell.querySelector('iframe');
-    const rec = { el: cell, idx: idx, canvas: cell.querySelector('canvas'), count: cell.querySelector('.count'), scrollCount: cell.querySelector('.scrollcount'), loaded: false };
+    const rec = { el: cell, idx: idx, group: group.name, canvas: cell.querySelector('canvas'), count: cell.querySelector('.count'), scrollCount: cell.querySelector('.scrollcount'), loaded: false };
     reportCells[screenId] = rec;
     iframeEl.addEventListener('load', function () { rec.loaded = true; });
 
@@ -1413,6 +1471,7 @@ async function render(supabase) {
   // that log at the moment each screen was first reached - used to
   // reconstruct screens that have no real URL (single-page JS state).
   let interactionsSoFar = [];
+  let lastProtoKey = null;
   let stateRecipes = {};
 
   // Raw data, one row per event. Session, project and participant are on
@@ -1462,8 +1521,10 @@ async function render(supabase) {
     const files = [];
     const ids = Object.keys(reportCells);
     for (let i = 0; i < ids.length; i++) {
-      const name = String(i + 1).padStart(2, '0') + '-' + (safeFileName(describeScreen(ids[i]).replace(/\.html?\b/i, '')) || 'screen') + '.png';
-      try { files.push({ name: name, blob: await captureCell(ids[i]) }); } catch (e) { console.warn('Could not capture', ids[i], e); }
+      const group = reportCells[ids[i]].group;
+      const folder = Object.keys(reportGroups).length > 1 ? (safeFileName(group) || 'prototype') + '/' : '';
+      const name = folder + String(i + 1).padStart(2, '0') + '-' + (safeFileName(describeScreen(ids[i]).replace(/\.html?\b/i, '')) || 'screen') + '.png';
+      try { files.push({ name: name, group: group, blob: await captureCell(ids[i]) }); } catch (e) { console.warn('Could not capture', ids[i], e); }
     }
     return files;
   }
@@ -1569,6 +1630,11 @@ async function render(supabase) {
       if (seen[e._id]) return;
       seen[e._id] = true;
 
+      if (e.screenId) {
+        const pk = screenPrototype(e.screenId).key;
+        if (lastProtoKey && pk !== lastProtoKey) interactionsSoFar.length = 0;
+        lastProtoKey = pk;
+      }
       if (e.screenId && !stateRecipes[e.screenId]) {
         stateRecipes[e.screenId] = interactionsSoFar.slice();
       }

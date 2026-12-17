@@ -209,3 +209,9 @@ a.btn.ghost{background:var(--accent-soft); color:var(--accent);}
 }
 .sidebar .zip-msg{flex-basis:auto;}
 .sidebar .zip-msg:empty{display:none;}
+/* Heatmaps grouped by prototype (headings only when there are several) */
+.report-groups{display:flex; flex-direction:column; gap:22px; margin-top:14px;}
+.report-groups .report-grid{margin-top:0;}
+.proto-group-head{display:none; align-items:baseline; gap:6px; padding-bottom:8px; margin-bottom:12px; border-bottom:1px solid var(--border); font-size:0.9rem;}
+.report-groups.multi .proto-group-head{display:flex;}
+.proto-group-head .pop-label{margin:0;}
