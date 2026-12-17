@@ -89,6 +89,17 @@ function screenPrototype(screenId) {
   return { key: host + dir, name: host + dir };
 }
 
+// Names of the prototypes a list of screens belongs to, in first-seen order.
+function prototypesSeen(screenIds) {
+  const names = [];
+  screenIds.forEach(function (id) {
+    if (!id) return;
+    const n = screenPrototype(id).name;
+    if (n && names.indexOf(n) === -1) names.push(n);
+  });
+  return names;
+}
+
 // The page URL only says which session (or project, for observers) this
 // is. The prototype lives in the sessions row (see switchPrototype()), so a
 // tester link keeps working even if you change prototype after sharing it.
@@ -348,9 +359,9 @@ function safeFileName(s) {
   return String(s || '').replace(/[\/\\:*?"<>|#~]+/g, '-').replace(/\s+/g, ' ').trim().replace(/^[.-]+|[.-]+$/g, '').slice(0, 80);
 }
 function csvRows(meta, events, header) {
-  const rows = header ? [['session', 'project', 'participant', 'session_name', 'type', 'screen', 'screen_id', 'x', 'y', 'hit', 'target', 'element', 't', 'time']] : [];
+  const rows = header ? [['session', 'project', 'participant', 'session_name', 'prototype', 'type', 'screen', 'screen_id', 'x', 'y', 'hit', 'target', 'element', 't', 'time']] : [];
   events.forEach(function (e) {
-    rows.push([meta.id, meta.project || '', meta.participant || '', meta.label || '', e.type,
+    rows.push([meta.id, meta.project || '', meta.participant || '', meta.label || '', e.screenId ? screenPrototype(e.screenId).name : '', e.type,
       e.screenId ? describeScreen(e.screenId) : '', e.screenId, e.x, e.y, e.hit, e.target,
       e.sel ? String(e.sel).split('@')[0] : '', e.t, e.t ? new Date(e.t).toISOString() : '']);
   });
@@ -608,14 +619,18 @@ async function renderSidebar(supabase) {
   const legacy = sidebarMode === '__none__';
   const projects = (viewOnly || !nameColumns) ? [] : await listProjects(supabase);
 
-  let q = supabase.from('sessions').select('id,created_at,label,participant,project,src,tester_id,all:events(count),taps:events(count)').eq('taps.type', 'tap');
+  let q = supabase.from('sessions').select('id,created_at,label,participant,project,src,tester_id,all:events(count),taps:events(count),navs:events(screen_id,t)')
+    .eq('taps.type', 'tap').eq('navs.type', 'nav').order('t', { referencedTable: 'navs' });
   q = legacy ? q.is('project', null).order('created_at', { ascending: false }).limit(300)
              : q.ilike('project', likeExact(sidebarMode)).order('created_at', { ascending: true });
   const { data, error } = await q;
   const count = function (r, k) { return (r[k] && r[k][0] && r[k][0].count) || 0; };
   const rows = (data || []).filter(function (r) { return !legacy || r.id === sessionId || count(r, 'all') > 0; });
   historyRows = {};
-  rows.forEach(function (r) { historyRows[r.id] = r; });
+  rows.forEach(function (r) {
+    r.protos = prototypesSeen((r.navs || []).map(function (n) { return n.screen_id; }));
+    historyRows[r.id] = r;
+  });
 
   const picker = viewOnly
     ? '<div class="side-project">' + escapeHtml(sessionProject || 'Single session') + '</div>'
@@ -633,7 +648,9 @@ async function renderSidebar(supabase) {
       const when = new Date(r.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
       const meta = here ? (testerId ? 'live' : 'this session') : (count(r, 'taps') + ' taps · ' + when);
       return '<li><button class="prow' + (here ? ' current' : '') + '" data-id="' + escapeHtml(r.id) + '">' +
-        '<span class="pname">' + escapeHtml(displayName(r)) + '</span><span class="pmeta">' + escapeHtml(meta) + '</span></button></li>';
+        '<span class="pmain"><span class="pname">' + escapeHtml(displayName(r)) + '</span>' +
+        (r.protos.length ? '<span class="pproto" title="Prototypes seen">' + escapeHtml(r.protos.join(', ')) + '</span>' : '') +
+        '</span><span class="pmeta">' + escapeHtml(meta) + '</span></button></li>';
     }).join('') + '</ul>';
 
   side.innerHTML =
@@ -804,7 +821,8 @@ function openReview(supabase, id) {
   panel.innerHTML =
     '<div class="review-head">' +
       '<div><div class="review-title">' + escapeHtml(displayName(r)) + '</div>' +
-      '<div class="muted small">' + escapeHtml(when) + ' · ' + escapeHtml(prototypeName(r.src)) + ' · ' + escapeHtml(r.id) + '</div></div>' +
+      '<div class="muted small">' + escapeHtml(when) + ' · ' + escapeHtml(r.id) + '</div>' +
+      '<div class="muted small" id="rvProtos"></div></div>' +
       '<span class="spacer"></span>' +
       (viewOnly ? '' : '<button class="ghost" id="rvRename">Rename</button>' + (!r.project ? '<button class="ghost" id="rvMove">Move to project</button>' : '')) +
       '<a class="btn ghost" href="' + escapeHtml(sessionWatchLink(r.id)) + '" target="_blank" rel="noopener">Open in new tab &#x2197;</a>' +
@@ -814,6 +832,11 @@ function openReview(supabase, id) {
     '<div class="heat-head"><h2>Heatmaps</h2><span class="spacer"></span><button class="ghost" id="rvCsv" disabled>CSV</button><button class="ghost" id="rvZip" disabled>Download zip</button></div>' +
     '<div class="report-grid" id="rvGrid"><p class="muted">Drawing heatmaps&hellip;</p></div>';
   panel._urls = [];
+  function showProtos(list) {
+    const el = panel.querySelector('#rvProtos');
+    if (el) el.textContent = list.length ? (list.length > 1 ? 'Prototypes seen: ' : 'Prototype seen: ') + list.join(', ') : 'No prototype opened yet';
+  }
+  showProtos(r.protos || []);
   panel.querySelector('#rvClose').addEventListener('click', closeReview);
   const rn = panel.querySelector('#rvRename');
   if (rn) rn.addEventListener('click', function () {
@@ -825,6 +848,7 @@ function openReview(supabase, id) {
   renderSessionInFrame(id).then(function (res) {
     if (token !== reviewToken) return;
     panel.querySelector('#rvStats').innerHTML = statsHtml(res.events);
+    showProtos(prototypesSeen(res.events.map(function (e) { return e.screenId; })));
     const wrap = panel.querySelector('#rvGrid');
     wrap.className = 'report-groups';
     wrap.innerHTML = res.files.length ? '' : '<p class="muted">No screens recorded.</p>';
