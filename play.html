@@ -137,7 +137,7 @@ async function init() {
   function endParticipation() {
     frame.src = 'about:blank';
     stage.style.display = 'none';
-    fail('This session has been handed to another participant. Thanks for taking part! If that\'s unexpected, ask your test organizer.');
+    fail('Session ended. Thanks for taking part!');
     try { supabase.removeAllChannels(); } catch (e) {}
   }
 

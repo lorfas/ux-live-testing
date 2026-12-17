@@ -867,9 +867,11 @@ async function render(supabase) {
       '<span class="status-pill" id="testerStatus"></span>' +
       (viewOnly ? '<span class="badge">Observer view</span>' : '') +
       '<span class="spacer"></span>' +
+      '<label class="proto-field"><span class="pop-label">Prototype</span>' +
       (viewOnly
-        ? '<span class="proto-name" title="Prototype">' + escapeHtml(prototypeName(protoSrc)) + '</span>'
-        : '<select id="srcSelect" aria-label="Prototype">' + prototypeOptions(protoList, protoSrc) + '</select>') +
+        ? '<span class="proto-name">' + escapeHtml(prototypeName(protoSrc)) + '</span>'
+        : '<select id="srcSelect">' + prototypeOptions(protoList, protoSrc) + '</select>') +
+      '</label>' +
       '<button class="warn-chip" id="trackerWarn" hidden>&#9888; tracker.js not found</button>' +
       (viewOnly ? '' : '<button class="ghost" id="restartBtn" title="Reloads the prototype on the participant\'s phone">&#8635; Restart prototype</button>') +
       '<div class="pop"><button class="ghost" id="shareBtn" aria-expanded="false">Share</button>' +
