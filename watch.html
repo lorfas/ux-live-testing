@@ -89,10 +89,22 @@ function downloadBlob(blob, filename) {
 // Human-readable label for a screen id, including the two synthetic
 // (no-real-URL) kinds: a pure-JS state toggle, or a scroll-depth "page"
 // within a real screen.
+// Prototypes uploaded from the dashboard are shown by upload.html?p=<name>
+// (&f=<page> for other pages). This reads that back from a path, prototype
+// src or screen id, or returns null.
+function uploadInfo(s) {
+  const m = /upload\.html\?p=([^&#~]*)(?:&f=([^&#~]*))?/.exec(String(s || ''));
+  if (!m) return null;
+  const dec = function (v) { try { return decodeURIComponent(v); } catch (e) { return v; } };
+  return { name: dec(m[1]), file: m[2] ? dec(m[2]) : 'index.html' };
+}
+function uploadSrc(name) { return 'upload.html?p=' + encodeURIComponent(name); }
+
 function describeScreen(screenId) {
   const s = String(screenId);
   const scrollMatch = /~~scroll:(\d+)/.exec(s);
-  const base = basename(s.split('~~')[0].split('#state:')[0]);
+  const up = uploadInfo(s);
+  const base = up ? up.file : basename(s.split('~~')[0].split('#state:')[0]);
   const cm = /~~carousel:([^~#]+)/.exec(s);
   const moved = cm ? cm[1].split('.') : [];
   const carousel = !moved.length ? '' : moved.length === 1
@@ -108,6 +120,8 @@ function describeScreen(screenId) {
 // gets its heatmaps split): the folder under prototypes/ for ours, the
 // host and folder for an external one.
 function screenPrototype(screenId) {
+  const up = uploadInfo(screenId);
+  if (up) return { key: 'u:' + up.name, name: up.name };
   const base = String(screenId).split('~~')[0].split('#')[0];
   let path = base, host = '';
   if (/^https?:\/\//i.test(base)) {
@@ -179,21 +193,198 @@ function fromRow(r) {
 // the repo is private, or the API rate limit is hit.
 async function listPrototypes() {
   if (cachedProtoList) return cachedProtoList;
-  cachedProtoList = [];
+  const [repo, uploads] = await Promise.all([listRepoPrototypes(), listUploadedPrototypes()]);
+  cachedProtoList = repo.concat(uploads.filter(function (x) { return !x.hidden; }));
+  return cachedProtoList;
+}
+// Prototypes uploaded from the dashboard (Supabase Storage, bucket
+// "prototypes", one folder each).
+let storageClient = null;
+function prototypeBucket() {
+  if (!storageClient) storageClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  return storageClient.storage.from('prototypes');
+}
+// Every uploaded prototype, hidden ones included (flag "hidden").
+async function listUploadedPrototypes() {
   try {
-    if (!/\.github\.io$/.test(location.hostname)) return cachedProtoList;
+    const [res, hidden] = await Promise.all([
+      prototypeBucket().list('', { limit: 1000, sortBy: { column: 'name', order: 'asc' } }),
+      hiddenPrototypes()
+    ]);
+    const data = res.data;
+    if (res.error || !data) return [];
+    // Folders come back without an id; files at the top level are ignored.
+    return data.filter(function (x) { return !x.id && x.name && x.name.charAt(0) !== '.'; })
+      .map(function (x) { return { name: x.name, path: uploadSrc(x.name), uploaded: true, hidden: hidden.has(x.name) }; });
+  } catch (e) { return []; }
+}
+// Hiding: the bucket takes new files but no deletes, so hiding and restoring
+// each add a small marker file to ".hidden/" (<time>_<hide|show>_<name in
+// hex>.txt). The newest marker for a name wins. Files stay where they are, so
+// old heatmaps keep their pictures.
+const HIDDEN_DIR = '.hidden';
+function toHex(s) { return Array.from(new TextEncoder().encode(s)).map(function (b) { return b.toString(16).padStart(2, '0'); }).join(''); }
+function fromHex(h) { try { return new TextDecoder().decode(new Uint8Array(h.match(/../g).map(function (x) { return parseInt(x, 16); }))); } catch (e) { return ''; } }
+async function hiddenPrototypes() {
+  const out = new Set();
+  try {
+    const { data } = await prototypeBucket().list(HIDDEN_DIR, { limit: 10000, sortBy: { column: 'name', order: 'asc' } });
+    (data || []).forEach(function (f) {
+      const m = /^(\d+)_(hide|show)_([0-9a-f]+)\.txt$/.exec(f.name || '');
+      if (!m) return;
+      const name = fromHex(m[3]);
+      if (m[2] === 'hide') out.add(name); else out.delete(name);
+    });
+  } catch (e) {}
+  return out;
+}
+async function setPrototypeHidden(name, hide) {
+  const file = HIDDEN_DIR + '/' + String(Date.now()).padStart(15, '0') + '_' + (hide ? 'hide' : 'show') + '_' + toHex(name) + '.txt';
+  const { error } = await prototypeBucket().upload(file, new Blob([name], { type: 'text/plain' }), { contentType: 'text/plain', upsert: false });
+  if (error) throw error;
+  cachedProtoList = null;
+}
+// Deleting: Supabase only lets files under 24 hours old be deleted (policy
+// "uxlt prototypes delete fresh", see README), so a mistaken upload can go
+// but nobody can wipe a prototype that's been around. The dashboard also
+// refuses if any session used it, so no heatmap loses its pictures.
+const DELETE_WINDOW_MS = 24 * 60 * 60 * 1000;
+async function listUploadFiles(prefix) {
+  const out = [];
+  const { data, error } = await prototypeBucket().list(prefix, { limit: 1000 });
+  if (error) throw error;
+  for (const x of data || []) {
+    if (x.id) out.push({ path: prefix + '/' + x.name, created: Date.parse(x.created_at) || 0 });
+    else if (x.name) out.push.apply(out, await listUploadFiles(prefix + '/' + x.name));
+  }
+  return out;
+}
+async function prototypeUsed(name) {
+  prototypeBucket(); // makes sure storageClient exists
+  const sb = storageClient;
+  const base = likeExact(uploadSrc(name));
+  const checks = ['', '&%', '#%', '~%'].map(function (end) {
+    return sb.from('events').select('id').like('screen_id', '%' + base + end).limit(1);
+  }).concat(['', '&%'].map(function (end) {
+    return sb.from('sessions').select('id').like('src', '%' + base + end).limit(1);
+  }));
+  const res = await Promise.all(checks);
+  if (res.some(function (r) { return r.error; })) return true; // unsure: don't offer delete
+  return res.some(function (r) { return r.data && r.data.length; });
+}
+async function deletePrototype(name, wasHidden) {
+  const files = await listUploadFiles(name);
+  if (!files.length) return;
+  const { data, error } = await prototypeBucket().remove(files.map(function (f) { return f.path; }));
+  if (error) throw error;
+  // Supabase skips files it isn't allowed to delete without an error.
+  if (!data || data.length < files.length) throw new Error('not allowed');
+  if (wasHidden) await setPrototypeHidden(name, false); // so a new upload with this name isn't hidden
+  cachedProtoList = null;
+}
+function timeAgo(ms) {
+  const m = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (m < 60) return m <= 1 ? 'just now' : m + ' min ago';
+  const hrs = Math.round(m / 60);
+  if (hrs < 24) return hrs + ' h ago';
+  const days = Math.round(hrs / 24);
+  return days === 1 ? '1 day ago' : days + ' days ago';
+}
+function managePrototypesDialog(onChange) {
+  const d = openDialog(
+    '<h2>Uploaded prototypes</h2>' +
+    '<p>Hiding takes a prototype out of the dropdowns. Its files stay, so heatmaps of past sessions keep their pictures, and you can restore it here.</p>' +
+    '<p class="muted small">Delete removes the files for good. It\'s only offered in the first 24 hours after uploading, and only if no session has used the prototype. Older ones can be deleted in Supabase (Storage, bucket "prototypes").</p>' +
+    '<div id="mpList"><p class="muted small">Loading&hellip;</p></div>' +
+    '<div class="form-error" id="mpError" role="alert"></div>' +
+    '<div class="dialog-actions"><button data-close>Done</button></div>');
+  const box = d.el.querySelector('#mpList'), err = d.el.querySelector('#mpError');
+  let info = {};
+  const row = function (x) {
+    const i = info[x.name] || {};
+    return '<li class="drow"><span class="pmain"><span class="pname">' + escapeHtml(x.name) + '</span>' +
+      (i.created ? '<span class="pproto">uploaded ' + timeAgo(i.created) + '</span>' : '') + '</span>' +
+      '<span class="row-actions"><button class="link-btn" data-name="' + escapeHtml(x.name) + '" data-hide="' + (x.hidden ? '' : '1') + '">' + (x.hidden ? 'Restore' : 'Hide') + '</button>' +
+      (i.deletable ? '<button class="link-btn danger-ghost" data-del="' + escapeHtml(x.name) + '" data-washidden="' + (x.hidden ? '1' : '') + '">Delete</button>' : '') +
+      '</span></li>';
+  };
+  async function loadInfo(list) {
+    const out = {};
+    await Promise.all(list.map(async function (x) {
+      try {
+        const files = await listUploadFiles(x.name);
+        const created = files.reduce(function (a, f) { return f.created && (!a || f.created < a) ? f.created : a; }, 0);
+        const fresh = created && Date.now() - created < DELETE_WINDOW_MS;
+        out[x.name] = { created: created, deletable: !!fresh && !(await prototypeUsed(x.name)) };
+      } catch (e) { out[x.name] = {}; }
+    }));
+    return out;
+  }
+  async function render() {
+    const list = await listUploadedPrototypes();
+    info = await loadInfo(list);
+    const shown = list.filter(function (x) { return !x.hidden; }), hidden = list.filter(function (x) { return x.hidden; });
+    box.innerHTML = (shown.length ? '<ul class="plist">' + shown.map(row).join('') + '</ul>' : '<p class="muted small">No uploaded prototypes in the dropdowns.</p>') +
+      (hidden.length ? '<details class="deleted-list"><summary>Hidden (' + hidden.length + ')</summary><ul class="plist">' + hidden.map(row).join('') + '</ul></details>' : '');
+  }
+  box.addEventListener('click', async function (e) {
+    const del = e.target.closest('button[data-del]');
+    if (del) {
+      const name = del.getAttribute('data-del'), wasHidden = !!del.getAttribute('data-washidden');
+      const c = openDialog(
+        '<h2>Delete "' + escapeHtml(name) + '" for good?</h2>' +
+        '<p>Its files are removed from storage. This can\'t be undone.</p>' +
+        '<div class="form-error" id="dpError" role="alert"></div>' +
+        '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button class="danger" id="dpGo">Delete</button></div>');
+      c.el.querySelector('#dpGo').addEventListener('click', async function () {
+        const go = this;
+        go.disabled = true;
+        try {
+          if (await prototypeUsed(name)) throw new Error('used');
+          await deletePrototype(name, wasHidden);
+          c.close();
+          toast('Deleted: ' + name);
+          await render();
+          if (onChange) onChange();
+        } catch (ex) {
+          console.warn(ex);
+          c.el.querySelector('#dpError').textContent = ex && ex.message === 'used'
+            ? 'A session has used this prototype, so it can only be hidden.'
+            : 'Could not delete it. Only uploads under 24 hours old can be deleted. Some files may already be gone; try again or use Supabase.';
+          go.disabled = false;
+        }
+      });
+      return;
+    }
+    const b = e.target.closest('button[data-name]');
+    if (!b) return;
+    b.disabled = true; err.textContent = '';
+    const name = b.getAttribute('data-name'), hide = !!b.getAttribute('data-hide');
+    try {
+      await setPrototypeHidden(name, hide);
+      toast((hide ? 'Hidden: ' : 'Restored: ') + name);
+      await render();
+      if (onChange) onChange();
+    } catch (ex) { console.warn(ex); err.textContent = 'Could not save that. Try again.'; b.disabled = false; }
+  });
+  render();
+}
+async function listRepoPrototypes() {
+  let list = [];
+  try {
+    if (!/\.github\.io$/.test(location.hostname)) return list;
     const owner = location.hostname.split('.')[0];
     const repo = location.pathname.split('/').filter(Boolean)[0];
-    if (!owner || !repo) return cachedProtoList;
+    if (!owner || !repo) return list;
     const resp = await fetch('https://api.github.com/repos/' + owner + '/' + repo + '/contents/prototypes');
-    if (!resp.ok) return cachedProtoList;
+    if (!resp.ok) return list;
     const items = await resp.json();
-    if (!Array.isArray(items)) return cachedProtoList;
-    cachedProtoList = items
+    if (!Array.isArray(items)) return list;
+    list = items
       .filter(function (i) { return i.type === 'dir'; })
       .map(function (i) { return { name: i.name, path: 'prototypes/' + i.name + '/index.html' }; });
-  } catch (e) { cachedProtoList = []; }
-  return cachedProtoList;
+  } catch (e) { list = []; }
+  return list;
 }
 
 init();
@@ -400,6 +591,8 @@ function updateTitle() {
 // Human-readable prototype name for the history list.
 function prototypeName(src) {
   if (!src) return '—';
+  const up = uploadInfo(src);
+  if (up) return up.name;
   const m = /^prototypes\/([^/]+)\//.exec(src);
   if (m) return m[1];
   try { const u = new URL(src); return u.host + u.pathname.replace(/\/index\.html$/, '/'); } catch (e) { return src; }
@@ -409,14 +602,17 @@ function safeFileName(s) {
   return String(s || '').replace(/[\/\\:*?"<>|#~]+/g, '-').replace(/\s+/g, ' ').trim().replace(/^[.-]+|[.-]+$/g, '').slice(0, 80);
 }
 function csvRows(meta, events, header) {
-  const rows = header ? [['session', 'project', 'participant', 'session_name', 'prototype', 'type', 'screen', 'screen_id', 'x', 'y', 'hit', 'target', 'element', 't', 'time']] : [];
+  const rows = header ? [['session', 'project', 'participant', 'session_name', 'prototype', 'type', 'screen', 'screen_id', 'x', 'y', 'hit', 'target', 'element', 't', 'time', 'date', 'local_time']] : [];
   events.forEach(function (e) {
     rows.push([meta.id, meta.project || '', meta.participant || '', meta.label || '', e.screenId ? screenPrototype(e.screenId).name : '', e.type,
       e.screenId ? describeScreen(e.screenId) : '', e.screenId, e.x, e.y, e.hit, e.target,
-      e.sel ? String(e.sel).split('@')[0] : '', e.t, e.t ? new Date(e.t).toISOString() : '']);
+      e.sel ? String(e.sel).split('@')[0] : '', e.t, e.t ? new Date(e.t).toISOString() : '', e.t ? localDate(e.t) : '', e.t ? localClock(e.t) : '']);
   });
   return rows;
 }
+function pad2(n) { return String(n).padStart(2, '0'); }
+function localDate(t) { const d = new Date(t); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+function localClock(t) { const d = new Date(t); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
 function csvText(rows) {
   return rows.map(function (r) {
     return r.map(function (v) {
@@ -581,6 +777,11 @@ async function startSession(supabase, project, participant, src) {
 async function prototypeProblem(p) {
   if (!p) return 'Choose a prototype, or type its path (e.g. prototypes/demo/index.html) or full https:// URL.';
   if (/^[a-z]+:/i.test(p) && !/^https?:\/\//i.test(p)) return 'Only http:// and https:// URLs work.';
+  const up = uploadInfo(p);
+  if (up) {
+    const list = await listUploadedPrototypes();
+    return list.some(function (x) { return x.name === up.name; }) ? '' : 'There is no uploaded prototype called "' + up.name + '".';
+  }
   if (!isExternal(p)) {
     // Same-origin file: check it exists. Paths are case-sensitive on GitHub Pages.
     let ok = false;
@@ -591,11 +792,150 @@ async function prototypeProblem(p) {
 }
 function prototypeOptions(list, current) {
   const known = list.some(function (x) { return x.path === current; });
-  return list.map(function (x) {
+  const opt = function (x) {
     return '<option value="' + escapeHtml(x.path) + '"' + (x.path === current ? ' selected' : '') + '>' + escapeHtml(x.name) + '</option>';
-  }).join('') +
+  };
+  const repo = list.filter(function (x) { return !x.uploaded; });
+  const uploaded = list.filter(function (x) { return x.uploaded; });
+  return repo.map(opt).join('') +
+    (uploaded.length ? '<optgroup label="Uploaded">' + uploaded.map(opt).join('') + '</optgroup>' : '') +
     (current && !known ? '<option value="' + escapeHtml(current) + '" selected>' + escapeHtml(prototypeName(current)) + '</option>' : '') +
+    '<option value="__upload__">&#x2912; Upload a prototype&hellip;</option>' +
+    '<option value="__manage__">Manage uploads&hellip;</option>' +
     '<option value="__custom__">Other path or URL&hellip;</option>';
+}
+
+// ---------- uploading a prototype ----------
+// The files go to Supabase Storage (bucket "prototypes", folder = the
+// prototype's name) and upload.html shows them. The bucket accepts new
+// files from this page but not overwrites or deletes, so nobody can break
+// someone else's prototype from here; a new version gets a new name.
+const UPLOAD_TYPES = {
+  html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript',
+  json: 'application/json', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+  gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', ico: 'image/x-icon', woff: 'font/woff', woff2: 'font/woff2',
+  ttf: 'font/ttf', otf: 'font/otf', mp4: 'video/mp4', webm: 'video/webm', mp3: 'audio/mpeg', txt: 'text/plain'
+};
+const UPLOAD_MAX_FILE = 25 * 1024 * 1024;
+function cleanPrototypeName(n) {
+  return String(n || '').replace(/[\/\\?#%&<>:"|*\u0000-\u001f]+/g, '-').replace(/\s+/g, ' ').trim().replace(/^[.-]+/, '').slice(0, 60);
+}
+// Files from a dropped folder (recursively), with paths relative to it.
+async function filesFromEntry(entry, prefix, out) {
+  if (entry.isFile) {
+    const file = await new Promise(function (res, rej) { entry.file(res, rej); });
+    out.push({ path: prefix + entry.name, file: file });
+  } else if (entry.isDirectory) {
+    const reader = entry.createReader();
+    let batch;
+    do {
+      batch = await new Promise(function (res, rej) { reader.readEntries(res, rej); });
+      for (const e of batch) await filesFromEntry(e, prefix + entry.name + '/', out);
+    } while (batch.length);
+  }
+}
+function uploadPrototypeDialog(onDone) {
+  const d = openDialog(
+    '<h2>Upload a prototype</h2>' +
+    '<p>An HTML prototype: a single <code>.html</code> file, or a folder with <code>index.html</code> and its images, styles and scripts (for example an exported or AI-made prototype). No tracker line needed.</p>' +
+    '<label class="field">Name in the prototype list<input id="upName" maxlength="60" placeholder="Checkout – version B"></label>' +
+    '<div class="drop-zone" id="upDrop"><div>Drop the folder or file here</div><div class="muted small">or</div>' +
+      '<div><button class="ghost" id="upPickFolder" type="button">Choose folder</button> <button class="ghost" id="upPickFiles" type="button">Choose file</button></div></div>' +
+    '<input type="file" id="upFolder" webkitdirectory multiple hidden><input type="file" id="upFiles" multiple accept=".html,.htm,text/html,image/*,.css,.js" hidden>' +
+    '<div class="muted small" id="upSummary"></div>' +
+    '<p class="muted small">Uploaded prototypes are public, like everything in this tool: don\'t upload confidential work. A prototype can\'t be replaced once uploaded; upload changes under a new name.</p>' +
+    '<div class="form-error" id="upError" role="alert"></div>' +
+    '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button id="upGo" disabled>Upload</button></div>');
+  const el = function (id) { return d.el.querySelector('#' + id); };
+  const nameIn = el('upName'), err = el('upError'), go = el('upGo'), summary = el('upSummary');
+  let files = [];
+  // Sets the chosen files (paths relative to the prototype's folder), picks
+  // the entry page and suggests a name.
+  function setFiles(list, suggested) {
+    err.textContent = '';
+    files = list.filter(function (f) {
+      return !f.path.split('/').some(function (seg) { return seg.charAt(0) === '.' || seg === '__MACOSX' || seg === 'node_modules'; });
+    });
+    const rootHtml = files.filter(function (f) { return /^[^/]+\.html?$/i.test(f.path); });
+    if (!files.some(function (f) { return f.path.toLowerCase() === 'index.html'; })) {
+      if (rootHtml.length === 1) rootHtml[0].path = 'index.html';
+      else {
+        files = [];
+        err.textContent = rootHtml.length ? 'There are several HTML pages. Name the first one index.html and try again.' : 'No HTML page found. Choose the prototype\'s .html file, or the folder it\'s in.';
+      }
+    }
+    const big = files.find(function (f) { return f.file.size > UPLOAD_MAX_FILE; });
+    if (big) { err.textContent = big.path + ' is bigger than 25 MB.'; files = []; }
+    const total = files.reduce(function (n, f) { return n + f.file.size; }, 0);
+    summary.textContent = files.length ? files.length + (files.length === 1 ? ' file, ' : ' files, ') + (total / 1048576).toFixed(1) + ' MB' + (total > 15 * 1048576 ? ' (large: every heatmap thumbnail loads it, so it may be slow)' : '') : '';
+    if (suggested && !nameIn.value.trim()) nameIn.value = cleanPrototypeName(suggested.replace(/\.html?$/i, ''));
+    go.disabled = !files.length;
+  }
+  el('upPickFolder').addEventListener('click', function () { el('upFolder').click(); });
+  el('upPickFiles').addEventListener('click', function () { el('upFiles').click(); });
+  el('upFolder').addEventListener('change', function () {
+    const list = Array.from(this.files).map(function (f) {
+      return { path: (f.webkitRelativePath || f.name).split('/').slice(1).join('/') || f.name, file: f };
+    });
+    const top = this.files[0] && (this.files[0].webkitRelativePath || '').split('/')[0];
+    setFiles(list, top);
+  });
+  el('upFiles').addEventListener('change', function () {
+    const list = Array.from(this.files).map(function (f) { return { path: f.name, file: f }; });
+    const html = list.find(function (f) { return /\.html?$/i.test(f.path); });
+    setFiles(list, html && html.path);
+  });
+  const drop = el('upDrop');
+  ['dragenter', 'dragover'].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add('over'); }); });
+  ['dragleave', 'drop'].forEach(function (t) { drop.addEventListener(t, function () { drop.classList.remove('over'); }); });
+  drop.addEventListener('drop', async function (e) {
+    e.preventDefault();
+    const entries = Array.from(e.dataTransfer.items || []).map(function (i) { return i.webkitGetAsEntry && i.webkitGetAsEntry(); }).filter(Boolean);
+    const out = [];
+    let suggested = '';
+    if (entries.length === 1 && entries[0].isDirectory) {
+      suggested = entries[0].name;
+      const reader = entries[0];
+      const tmp = [];
+      await filesFromEntry(reader, '', tmp);
+      tmp.forEach(function (f) { out.push({ path: f.path.split('/').slice(1).join('/'), file: f.file }); });
+    } else {
+      for (const en of entries) await filesFromEntry(en, '', out);
+      const html = out.find(function (f) { return /^[^/]+\.html?$/i.test(f.path); });
+      suggested = html ? html.path : '';
+    }
+    setFiles(out, suggested);
+  });
+  nameIn.addEventListener('input', function () { err.textContent = ''; });
+  go.addEventListener('click', async function () {
+    const name = cleanPrototypeName(nameIn.value);
+    if (!name) { err.textContent = 'Enter a name.'; return; }
+    go.disabled = true;
+    cachedProtoList = null;
+    const existing = await listPrototypes();
+    if (existing.some(function (x) { return x.name.toLowerCase() === name.toLowerCase(); })) {
+      err.textContent = 'There is already a prototype called "' + name + '". Choose another name.';
+      go.disabled = false; return;
+    }
+    const bucket = prototypeBucket();
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      summary.textContent = 'Uploading ' + (i + 1) + ' of ' + files.length + '…';
+      const ext = (f.path.split('.').pop() || '').toLowerCase();
+      const type = UPLOAD_TYPES[ext] || f.file.type || 'application/octet-stream';
+      const res = await bucket.upload(name + '/' + f.path, f.file, { contentType: type, upsert: false, cacheControl: '3600' });
+      if (res.error) {
+        console.warn('Upload failed', f.path, res.error);
+        err.textContent = 'Could not upload ' + f.path + ' (' + (res.error.message || 'error') + '). Try again under a different name.';
+        summary.textContent = '';
+        return;
+      }
+    }
+    cachedProtoList = null;
+    d.close();
+    toast('"' + name + '" uploaded');
+    onDone(uploadSrc(name));
+  });
 }
 
 // New project form, used on the start page and in the sidebar dialog.
@@ -605,17 +945,42 @@ async function newProjectForm(container, supabase, onCancel) {
     '<h2>New project</h2>' +
     '<label class="field">Project name<input id="npName" maxlength="80" placeholder="Dietary filters"></label>' +
     '<label class="field">First participant<input id="npPart" maxlength="80" value="Participant 1"></label>' +
-    '<label class="field">Prototype<select id="npProto">' + (protos.length ? '' : '<option value="" selected disabled>Choose…</option>') + prototypeOptions(protos, protos.length ? protos[0].path : '') + '</select></label>' +
+    '<label class="field">Prototype<select id="npProto">' + prototypeOptions(protos, protos.length ? protos[0].path : '') + '</select></label>' +
     '<label class="field" id="npCustomWrap" hidden>Path or URL<input id="npCustom" placeholder="prototypes/demo/index.html or https://…"></label>' +
     '<div class="form-error" id="npError" role="alert"></div>' +
     '<div class="dialog-actions">' + (onCancel ? '<button class="ghost" id="npCancel">Cancel</button>' : '') + '<button id="npCreate">Create and start</button></div>';
   const sel = container.querySelector('#npProto');
   const customWrap = container.querySelector('#npCustomWrap');
   const err = container.querySelector('#npError');
-  const sync = function () { customWrap.hidden = !(sel.value === '__custom__' || !protos.length); };
+  const sync = function () { customWrap.hidden = sel.value !== '__custom__'; };
   if (!protos.length) sel.value = '__custom__';
   sync();
-  sel.addEventListener('change', sync);
+  let lastPick = sel.value;
+  sel.addEventListener('change', function () {
+    if (sel.value === '__upload__') {
+      sel.value = lastPick;
+      uploadPrototypeDialog(async function (src) {
+        const list = await listPrototypes();
+        sel.innerHTML = prototypeOptions(list, src);
+        sel.value = src; lastPick = src; sync();
+      });
+      return;
+    }
+    if (sel.value === '__manage__') {
+      sel.value = lastPick;
+      managePrototypesDialog(async function () {
+        const list = await listPrototypes();
+        // A prototype that was just hidden can't stay picked for a new project.
+        const still = lastPick === '__custom__' || list.some(function (x) { return x.path === lastPick; });
+        sel.innerHTML = prototypeOptions(list, still ? lastPick : '');
+        if (still) sel.value = lastPick; else if (!list.length) sel.value = '__custom__';
+        lastPick = sel.value; sync();
+      });
+      return;
+    }
+    lastPick = sel.value;
+    sync();
+  });
   if (onCancel) container.querySelector('#npCancel').addEventListener('click', onCancel);
   container.querySelectorAll('input').forEach(function (i) { i.addEventListener('input', function () { err.textContent = ''; }); });
   container.querySelector('#npCreate').addEventListener('click', async function () {
@@ -697,7 +1062,8 @@ async function renderSidebar(supabase) {
   const list = error ? '<p class="muted">Could not load sessions.</p>' : !rows.length ? '<p class="muted">No sessions yet.</p>' :
     '<ul class="plist">' + rows.map(function (r) {
       const here = r.id === sessionId;
-      const when = new Date(r.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+      const st = sessionStart(r).at;
+      const when = st.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ', ' + fmtTime(st);
       const meta = here ? (sessionEnded() ? 'ended' : participantJoined() ? 'live' : 'this session') : (count(r, 'taps') + ' taps · ' + when);
       return '<li><button class="prow' + (here ? ' current' : '') + '" data-id="' + escapeHtml(r.id) + '">' +
         '<span class="pmain"><span class="pname">' + escapeHtml(displayName(r)) + '</span>' +
@@ -934,7 +1300,17 @@ function statsHtml(events) {
   const ts = events.map(function (e) { return e.t; }).filter(Boolean);
   const dur = ts.length ? Math.round((Math.max.apply(null, ts) - Math.min.apply(null, ts)) / 1000) : 0;
   const miss = taps.length ? Math.round(100 * (taps.length - hits.length) / taps.length) : 0;
-  return '<div class="stat"><b>' + taps.length + '</b>Taps</div><div class="stat"><b>' + miss + '%</b>Miss rate</div><div class="stat"><b>' + fmtDuration(dur) + '</b>Length</div>';
+  const start = ts.length ? new Date(Math.min.apply(null, ts)) : null;
+  return '<div class="stat"><b>' + taps.length + '</b>Taps</div><div class="stat"><b>' + miss + '%</b>Miss rate</div><div class="stat"><b>' + fmtDuration(dur) + '</b>Length</div>' +
+    (start ? '<div class="stat" title="When the participant started"><b>' + escapeHtml(fmtTime(start)) + '</b>' + escapeHtml(fmtDate(start)) + '</div>' : '');
+}
+function fmtDate(d) { return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }); }
+function fmtTime(d) { return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); }
+// When a participant started: their first page load, or (nothing yet) when
+// the session was created.
+function sessionStart(r) {
+  const t = (r.navs || []).map(function (n) { return n.t; }).filter(Boolean);
+  return t.length ? { at: new Date(Math.min.apply(null, t)), started: true } : { at: new Date(r.created_at), started: false };
 }
 function openReview(supabase, id) {
   const r = historyRows[id];
@@ -943,7 +1319,8 @@ function openReview(supabase, id) {
   const token = reviewToken;
   const panel = document.getElementById('reviewPanel');
   panel.hidden = false;
-  const when = new Date(r.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const st = sessionStart(r);
+  const when = (st.started ? 'Started ' : 'Created ') + st.at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   panel.innerHTML =
     '<div class="review-head">' +
       '<div><div class="review-title">' + escapeHtml(displayName(r)) + '</div>' +
@@ -1034,7 +1411,7 @@ async function switchPrototype(supabase, newSrc) {
 }
 
 async function render(supabase) {
-  const protoList = await listPrototypes();
+  let protoList = await listPrototypes();
   closeReview();
   document.body.classList.add('shell');
 
@@ -1086,7 +1463,7 @@ async function render(supabase) {
     '<div class="main">' +
       '<aside class="sidebar" id="sidebar"></aside>' +
       '<section class="mirror-col">' +
-        '<div class="mirror-box" id="mirrorBox"><div class="frame-wrap" id="mirrorWrap"><iframe id="mirrorFrame" title="Live mirror of the participant\'s screen"></iframe>' +
+        '<div class="mirror-box" id="mirrorBox"><div class="frame-wrap" id="mirrorWrap"><iframe id="mirrorFrame" tabindex="-1" title="Live mirror of the participant\'s screen"></iframe>' +
           '<div class="waiting" id="waitingMsg">Waiting for the participant to open the link&hellip;</div>' +
         '</div></div>' +
         '<span class="status-dot" id="statusDot" hidden></span>' +
@@ -1252,6 +1629,19 @@ async function render(supabase) {
   // Prototype switcher; "Other path or URL…" opens a small dialog.
   const srcSelect = document.getElementById('srcSelect');
   if (srcSelect) srcSelect.addEventListener('change', function () {
+    if (srcSelect.value === '__upload__') {
+      srcSelect.value = protoSrc || '';
+      uploadPrototypeDialog(function (src) { switchPrototype(supabase, src); });
+      return;
+    }
+    if (srcSelect.value === '__manage__') {
+      srcSelect.value = protoSrc || '';
+      managePrototypesDialog(async function () {
+        protoList = await listPrototypes();
+        srcSelect.innerHTML = prototypeOptions(protoList, protoSrc || '');
+      });
+      return;
+    }
     if (srcSelect.value !== '__custom__') { switchPrototype(supabase, srcSelect.value); return; }
     srcSelect.value = protoSrc || '';
     openCustomPrototype();
@@ -1326,6 +1716,14 @@ async function render(supabase) {
 
   mirrorFrame.addEventListener('load', function () {
     mirrorReady = true;
+    // View only: hide the page's scrollbars so it doesn't look scrollable
+    // (clicks and scrolling are already blocked in CSS).
+    const mw = sameOriginWin(mirrorFrame);
+    if (mw) try {
+      const st = mw.document.createElement('style');
+      st.textContent = 'html,body,*{scrollbar-width:none!important}::-webkit-scrollbar{display:none!important}';
+      (mw.document.head || mw.document.documentElement).appendChild(st);
+    } catch (e) {}
     const queue = pendingReplays;
     pendingReplays = [];
     queue.forEach(function (pt) {
@@ -1763,17 +2161,8 @@ async function render(supabase) {
   }
 
   function redrawStats() {
+    document.getElementById('statsRow').innerHTML = statsHtml(allEvents);
     const taps = allEvents.filter(function (e) { return e.type === 'tap'; });
-    const hits = taps.filter(function (e) { return e.hit; });
-    const first = allEvents.length ? Math.min.apply(null, allEvents.map(function (e) { return e.t; })) : null;
-    const last = allEvents.length ? Math.max.apply(null, allEvents.map(function (e) { return e.t; })) : null;
-    const durationSec = (first && last) ? Math.round((last - first) / 1000) : 0;
-    const missRate = taps.length ? Math.round(100 * (taps.length - hits.length) / taps.length) : 0;
-
-    document.getElementById('statsRow').innerHTML =
-      '<div class="stat"><b>' + taps.length + '</b>Taps</div>' +
-      '<div class="stat"><b>' + missRate + '%</b>Miss rate</div>' +
-      '<div class="stat"><b>' + fmtDuration(durationSec) + '</b>Length</div>';
 
     const insight = document.getElementById('insight');
     const byScreen = {};
