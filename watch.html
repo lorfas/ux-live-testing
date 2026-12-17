@@ -89,10 +89,22 @@ function downloadBlob(blob, filename) {
 // Human-readable label for a screen id, including the two synthetic
 // (no-real-URL) kinds: a pure-JS state toggle, or a scroll-depth "page"
 // within a real screen.
+// Prototypes uploaded from the dashboard are shown by upload.html?p=<name>
+// (&f=<page> for other pages). This reads that back from a path, prototype
+// src or screen id, or returns null.
+function uploadInfo(s) {
+  const m = /upload\.html\?p=([^&#~]*)(?:&f=([^&#~]*))?/.exec(String(s || ''));
+  if (!m) return null;
+  const dec = function (v) { try { return decodeURIComponent(v); } catch (e) { return v; } };
+  return { name: dec(m[1]), file: m[2] ? dec(m[2]) : 'index.html' };
+}
+function uploadSrc(name) { return 'upload.html?p=' + encodeURIComponent(name); }
+
 function describeScreen(screenId) {
   const s = String(screenId);
   const scrollMatch = /~~scroll:(\d+)/.exec(s);
-  const base = basename(s.split('~~')[0].split('#state:')[0]);
+  const up = uploadInfo(s);
+  const base = up ? up.file : basename(s.split('~~')[0].split('#state:')[0]);
   const cm = /~~carousel:([^~#]+)/.exec(s);
   const moved = cm ? cm[1].split('.') : [];
   const carousel = !moved.length ? '' : moved.length === 1
@@ -108,6 +120,8 @@ function describeScreen(screenId) {
 // gets its heatmaps split): the folder under prototypes/ for ours, the
 // host and folder for an external one.
 function screenPrototype(screenId) {
+  const up = uploadInfo(screenId);
+  if (up) return { key: 'u:' + up.name, name: up.name };
   const base = String(screenId).split('~~')[0].split('#')[0];
   let path = base, host = '';
   if (/^https?:\/\//i.test(base)) {
@@ -179,21 +193,42 @@ function fromRow(r) {
 // the repo is private, or the API rate limit is hit.
 async function listPrototypes() {
   if (cachedProtoList) return cachedProtoList;
-  cachedProtoList = [];
+  const [repo, uploads] = await Promise.all([listRepoPrototypes(), listUploadedPrototypes()]);
+  cachedProtoList = repo.concat(uploads);
+  return cachedProtoList;
+}
+// Prototypes uploaded from the dashboard (Supabase Storage, bucket
+// "prototypes", one folder each).
+let storageClient = null;
+function prototypeBucket() {
+  if (!storageClient) storageClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  return storageClient.storage.from('prototypes');
+}
+async function listUploadedPrototypes() {
   try {
-    if (!/\.github\.io$/.test(location.hostname)) return cachedProtoList;
+    const { data, error } = await prototypeBucket().list('', { limit: 1000, sortBy: { column: 'name', order: 'asc' } });
+    if (error || !data) return [];
+    // Folders come back without an id; files at the top level are ignored.
+    return data.filter(function (x) { return !x.id && x.name && x.name.charAt(0) !== '.'; })
+      .map(function (x) { return { name: x.name, path: uploadSrc(x.name), uploaded: true }; });
+  } catch (e) { return []; }
+}
+async function listRepoPrototypes() {
+  let list = [];
+  try {
+    if (!/\.github\.io$/.test(location.hostname)) return list;
     const owner = location.hostname.split('.')[0];
     const repo = location.pathname.split('/').filter(Boolean)[0];
-    if (!owner || !repo) return cachedProtoList;
+    if (!owner || !repo) return list;
     const resp = await fetch('https://api.github.com/repos/' + owner + '/' + repo + '/contents/prototypes');
-    if (!resp.ok) return cachedProtoList;
+    if (!resp.ok) return list;
     const items = await resp.json();
-    if (!Array.isArray(items)) return cachedProtoList;
-    cachedProtoList = items
+    if (!Array.isArray(items)) return list;
+    list = items
       .filter(function (i) { return i.type === 'dir'; })
       .map(function (i) { return { name: i.name, path: 'prototypes/' + i.name + '/index.html' }; });
-  } catch (e) { cachedProtoList = []; }
-  return cachedProtoList;
+  } catch (e) { list = []; }
+  return list;
 }
 
 init();
@@ -400,6 +435,8 @@ function updateTitle() {
 // Human-readable prototype name for the history list.
 function prototypeName(src) {
   if (!src) return '—';
+  const up = uploadInfo(src);
+  if (up) return up.name;
   const m = /^prototypes\/([^/]+)\//.exec(src);
   if (m) return m[1];
   try { const u = new URL(src); return u.host + u.pathname.replace(/\/index\.html$/, '/'); } catch (e) { return src; }
@@ -581,6 +618,11 @@ async function startSession(supabase, project, participant, src) {
 async function prototypeProblem(p) {
   if (!p) return 'Choose a prototype, or type its path (e.g. prototypes/demo/index.html) or full https:// URL.';
   if (/^[a-z]+:/i.test(p) && !/^https?:\/\//i.test(p)) return 'Only http:// and https:// URLs work.';
+  const up = uploadInfo(p);
+  if (up) {
+    const list = await listUploadedPrototypes();
+    return list.some(function (x) { return x.name === up.name; }) ? '' : 'There is no uploaded prototype called "' + up.name + '".';
+  }
   if (!isExternal(p)) {
     // Same-origin file: check it exists. Paths are case-sensitive on GitHub Pages.
     let ok = false;
@@ -591,11 +633,149 @@ async function prototypeProblem(p) {
 }
 function prototypeOptions(list, current) {
   const known = list.some(function (x) { return x.path === current; });
-  return list.map(function (x) {
+  const opt = function (x) {
     return '<option value="' + escapeHtml(x.path) + '"' + (x.path === current ? ' selected' : '') + '>' + escapeHtml(x.name) + '</option>';
-  }).join('') +
+  };
+  const repo = list.filter(function (x) { return !x.uploaded; });
+  const uploaded = list.filter(function (x) { return x.uploaded; });
+  return repo.map(opt).join('') +
+    (uploaded.length ? '<optgroup label="Uploaded">' + uploaded.map(opt).join('') + '</optgroup>' : '') +
     (current && !known ? '<option value="' + escapeHtml(current) + '" selected>' + escapeHtml(prototypeName(current)) + '</option>' : '') +
+    '<option value="__upload__">&#x2912; Upload a prototype&hellip;</option>' +
     '<option value="__custom__">Other path or URL&hellip;</option>';
+}
+
+// ---------- uploading a prototype ----------
+// The files go to Supabase Storage (bucket "prototypes", folder = the
+// prototype's name) and upload.html shows them. The bucket accepts new
+// files from this page but not overwrites or deletes, so nobody can break
+// someone else's prototype from here; a new version gets a new name.
+const UPLOAD_TYPES = {
+  html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript', mjs: 'text/javascript',
+  json: 'application/json', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+  gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', ico: 'image/x-icon', woff: 'font/woff', woff2: 'font/woff2',
+  ttf: 'font/ttf', otf: 'font/otf', mp4: 'video/mp4', webm: 'video/webm', mp3: 'audio/mpeg', txt: 'text/plain'
+};
+const UPLOAD_MAX_FILE = 25 * 1024 * 1024;
+function cleanPrototypeName(n) {
+  return String(n || '').replace(/[\/\\?#%&<>:"|*\u0000-\u001f]+/g, '-').replace(/\s+/g, ' ').trim().replace(/^[.-]+/, '').slice(0, 60);
+}
+// Files from a dropped folder (recursively), with paths relative to it.
+async function filesFromEntry(entry, prefix, out) {
+  if (entry.isFile) {
+    const file = await new Promise(function (res, rej) { entry.file(res, rej); });
+    out.push({ path: prefix + entry.name, file: file });
+  } else if (entry.isDirectory) {
+    const reader = entry.createReader();
+    let batch;
+    do {
+      batch = await new Promise(function (res, rej) { reader.readEntries(res, rej); });
+      for (const e of batch) await filesFromEntry(e, prefix + entry.name + '/', out);
+    } while (batch.length);
+  }
+}
+function uploadPrototypeDialog(onDone) {
+  const d = openDialog(
+    '<h2>Upload a prototype</h2>' +
+    '<p>An HTML prototype: a single <code>.html</code> file, or a folder with <code>index.html</code> and its images, styles and scripts (for example an exported or AI-made prototype). No tracker line needed.</p>' +
+    '<label class="field">Name in the prototype list<input id="upName" maxlength="60" placeholder="Checkout – version B"></label>' +
+    '<div class="drop-zone" id="upDrop"><div>Drop the folder or file here</div><div class="muted small">or</div>' +
+      '<div><button class="ghost" id="upPickFolder" type="button">Choose folder</button> <button class="ghost" id="upPickFiles" type="button">Choose file</button></div></div>' +
+    '<input type="file" id="upFolder" webkitdirectory multiple hidden><input type="file" id="upFiles" multiple accept=".html,.htm,text/html,image/*,.css,.js" hidden>' +
+    '<div class="muted small" id="upSummary"></div>' +
+    '<p class="muted small">Uploaded prototypes are public, like everything in this tool: don\'t upload confidential work. A prototype can\'t be replaced once uploaded; upload changes under a new name.</p>' +
+    '<div class="form-error" id="upError" role="alert"></div>' +
+    '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button id="upGo" disabled>Upload</button></div>');
+  const el = function (id) { return d.el.querySelector('#' + id); };
+  const nameIn = el('upName'), err = el('upError'), go = el('upGo'), summary = el('upSummary');
+  let files = [];
+  // Sets the chosen files (paths relative to the prototype's folder), picks
+  // the entry page and suggests a name.
+  function setFiles(list, suggested) {
+    err.textContent = '';
+    files = list.filter(function (f) {
+      return !f.path.split('/').some(function (seg) { return seg.charAt(0) === '.' || seg === '__MACOSX' || seg === 'node_modules'; });
+    });
+    const rootHtml = files.filter(function (f) { return /^[^/]+\.html?$/i.test(f.path); });
+    if (!files.some(function (f) { return f.path.toLowerCase() === 'index.html'; })) {
+      if (rootHtml.length === 1) rootHtml[0].path = 'index.html';
+      else {
+        files = [];
+        err.textContent = rootHtml.length ? 'There are several HTML pages. Name the first one index.html and try again.' : 'No HTML page found. Choose the prototype\'s .html file, or the folder it\'s in.';
+      }
+    }
+    const big = files.find(function (f) { return f.file.size > UPLOAD_MAX_FILE; });
+    if (big) { err.textContent = big.path + ' is bigger than 25 MB.'; files = []; }
+    const total = files.reduce(function (n, f) { return n + f.file.size; }, 0);
+    summary.textContent = files.length ? files.length + (files.length === 1 ? ' file, ' : ' files, ') + (total / 1048576).toFixed(1) + ' MB' + (total > 15 * 1048576 ? ' (large: every heatmap thumbnail loads it, so it may be slow)' : '') : '';
+    if (suggested && !nameIn.value.trim()) nameIn.value = cleanPrototypeName(suggested.replace(/\.html?$/i, ''));
+    go.disabled = !files.length;
+  }
+  el('upPickFolder').addEventListener('click', function () { el('upFolder').click(); });
+  el('upPickFiles').addEventListener('click', function () { el('upFiles').click(); });
+  el('upFolder').addEventListener('change', function () {
+    const list = Array.from(this.files).map(function (f) {
+      return { path: (f.webkitRelativePath || f.name).split('/').slice(1).join('/') || f.name, file: f };
+    });
+    const top = this.files[0] && (this.files[0].webkitRelativePath || '').split('/')[0];
+    setFiles(list, top);
+  });
+  el('upFiles').addEventListener('change', function () {
+    const list = Array.from(this.files).map(function (f) { return { path: f.name, file: f }; });
+    const html = list.find(function (f) { return /\.html?$/i.test(f.path); });
+    setFiles(list, html && html.path);
+  });
+  const drop = el('upDrop');
+  ['dragenter', 'dragover'].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add('over'); }); });
+  ['dragleave', 'drop'].forEach(function (t) { drop.addEventListener(t, function () { drop.classList.remove('over'); }); });
+  drop.addEventListener('drop', async function (e) {
+    e.preventDefault();
+    const entries = Array.from(e.dataTransfer.items || []).map(function (i) { return i.webkitGetAsEntry && i.webkitGetAsEntry(); }).filter(Boolean);
+    const out = [];
+    let suggested = '';
+    if (entries.length === 1 && entries[0].isDirectory) {
+      suggested = entries[0].name;
+      const reader = entries[0];
+      const tmp = [];
+      await filesFromEntry(reader, '', tmp);
+      tmp.forEach(function (f) { out.push({ path: f.path.split('/').slice(1).join('/'), file: f.file }); });
+    } else {
+      for (const en of entries) await filesFromEntry(en, '', out);
+      const html = out.find(function (f) { return /^[^/]+\.html?$/i.test(f.path); });
+      suggested = html ? html.path : '';
+    }
+    setFiles(out, suggested);
+  });
+  nameIn.addEventListener('input', function () { err.textContent = ''; });
+  go.addEventListener('click', async function () {
+    const name = cleanPrototypeName(nameIn.value);
+    if (!name) { err.textContent = 'Enter a name.'; return; }
+    go.disabled = true;
+    cachedProtoList = null;
+    const existing = await listPrototypes();
+    if (existing.some(function (x) { return x.name.toLowerCase() === name.toLowerCase(); })) {
+      err.textContent = 'There is already a prototype called "' + name + '". Choose another name.';
+      go.disabled = false; return;
+    }
+    const bucket = prototypeBucket();
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      summary.textContent = 'Uploading ' + (i + 1) + ' of ' + files.length + '…';
+      const ext = (f.path.split('.').pop() || '').toLowerCase();
+      const type = UPLOAD_TYPES[ext] || f.file.type || 'application/octet-stream';
+      const res = await bucket.upload(name + '/' + f.path, f.file, { contentType: type, upsert: false, cacheControl: '3600' });
+      if (res.error) {
+        console.warn('Upload failed', f.path, res.error);
+        err.textContent = 'Could not upload ' + f.path + ' (' + (res.error.message || 'error') + '). Try again under a different name.';
+        summary.textContent = '';
+        return;
+      }
+    }
+    cachedProtoList = null;
+    d.close();
+    toast('"' + name + '" uploaded');
+    onDone(uploadSrc(name));
+  });
 }
 
 // New project form, used on the start page and in the sidebar dialog.
@@ -605,17 +785,30 @@ async function newProjectForm(container, supabase, onCancel) {
     '<h2>New project</h2>' +
     '<label class="field">Project name<input id="npName" maxlength="80" placeholder="Dietary filters"></label>' +
     '<label class="field">First participant<input id="npPart" maxlength="80" value="Participant 1"></label>' +
-    '<label class="field">Prototype<select id="npProto">' + (protos.length ? '' : '<option value="" selected disabled>Choose…</option>') + prototypeOptions(protos, protos.length ? protos[0].path : '') + '</select></label>' +
+    '<label class="field">Prototype<select id="npProto">' + prototypeOptions(protos, protos.length ? protos[0].path : '') + '</select></label>' +
     '<label class="field" id="npCustomWrap" hidden>Path or URL<input id="npCustom" placeholder="prototypes/demo/index.html or https://…"></label>' +
     '<div class="form-error" id="npError" role="alert"></div>' +
     '<div class="dialog-actions">' + (onCancel ? '<button class="ghost" id="npCancel">Cancel</button>' : '') + '<button id="npCreate">Create and start</button></div>';
   const sel = container.querySelector('#npProto');
   const customWrap = container.querySelector('#npCustomWrap');
   const err = container.querySelector('#npError');
-  const sync = function () { customWrap.hidden = !(sel.value === '__custom__' || !protos.length); };
+  const sync = function () { customWrap.hidden = sel.value !== '__custom__'; };
   if (!protos.length) sel.value = '__custom__';
   sync();
-  sel.addEventListener('change', sync);
+  let lastPick = sel.value;
+  sel.addEventListener('change', function () {
+    if (sel.value === '__upload__') {
+      sel.value = lastPick;
+      uploadPrototypeDialog(async function (src) {
+        const list = await listPrototypes();
+        sel.innerHTML = prototypeOptions(list, src);
+        sel.value = src; lastPick = src; sync();
+      });
+      return;
+    }
+    lastPick = sel.value;
+    sync();
+  });
   if (onCancel) container.querySelector('#npCancel').addEventListener('click', onCancel);
   container.querySelectorAll('input').forEach(function (i) { i.addEventListener('input', function () { err.textContent = ''; }); });
   container.querySelector('#npCreate').addEventListener('click', async function () {
@@ -1252,6 +1445,11 @@ async function render(supabase) {
   // Prototype switcher; "Other path or URL…" opens a small dialog.
   const srcSelect = document.getElementById('srcSelect');
   if (srcSelect) srcSelect.addEventListener('change', function () {
+    if (srcSelect.value === '__upload__') {
+      srcSelect.value = protoSrc || '';
+      uploadPrototypeDialog(function (src) { switchPrototype(supabase, src); });
+      return;
+    }
     if (srcSelect.value !== '__custom__') { switchPrototype(supabase, srcSelect.value); return; }
     srcSelect.value = protoSrc || '';
     openCustomPrototype();

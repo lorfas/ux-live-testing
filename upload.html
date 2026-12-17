@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>
+// Shows a prototype uploaded from the dashboard: upload.html?p=<name>.
+//
+// Uploaded prototypes live in Supabase Storage (bucket "prototypes",
+// folder <name>/, entry page index.html). Storage serves HTML as plain
+// text, so the page can't be framed from there directly - and it has to be
+// on this site anyway, so play.html and watch.html can instrument it (live
+// mirror, full heatmap screenshots) like a prototype in the repo. This page
+// reads the uploaded index.html and writes it into itself while loading,
+// with a <base> pointing at the storage folder so its images, styles and
+// scripts load from there.
+//
+// The read is synchronous on purpose: writing during parsing means the
+// prototype's own content is this page, and the frame's load event fires
+// once, after it - exactly like a normal page.
+(function () {
+  function fail(text) {
+    document.write('<title>Prototype not found</title><body style="font-family:system-ui,sans-serif;padding:24px;color:#555">' + text + '</body>');
+  }
+  var params = new URLSearchParams(location.search);
+  var name = params.get('p') || '';
+  // Another page of a multi-page prototype: upload.html?p=<name>&f=<file>.
+  var file = params.get('f') || 'index.html';
+  if (/(^|\/)\.\.(\/|$)/.test(file) || /^[a-z]+:/i.test(file)) file = 'index.html';
+  if (!name) { fail('No prototype named in the link.'); return; }
+  // The Supabase address lives in supabase-config.js (an ES module), read
+  // here as text so it's only written in one place.
+  var url = '';
+  try {
+    var c = new XMLHttpRequest();
+    c.open('GET', 'supabase-config.js', false);
+    c.send();
+    var m = /SUPABASE_URL\s*=\s*["']([^"']+)["']/.exec(c.responseText);
+    url = m ? m[1].replace(/\/+$/, '') : '';
+  } catch (e) {}
+  if (!url) { fail('Could not read supabase-config.js.'); return; }
+  var base = url + '/storage/v1/object/public/prototypes/' + encodeURIComponent(name) + '/';
+  var html = '';
+  try {
+    var x = new XMLHttpRequest();
+    x.open('GET', base + file.split('/').map(encodeURIComponent).join('/'), false);
+    x.send();
+    if (x.status !== 200) { fail('This prototype isn\'t available (it may have been renamed or not uploaded yet).'); return; }
+    html = x.responseText;
+  } catch (e) { fail('Could not load the prototype. Check the connection and reload.'); return; }
+  // Full address of this loader: with <base> set, relative addresses would
+  // point at storage instead.
+  var self = location.origin + location.pathname;
+  var pageDir = file.indexOf('/') >= 0 ? file.replace(/[^/]*$/, '') : '';
+  var pageBase = base + pageDir.split('/').map(encodeURIComponent).join('/');
+  var baseTag = '<base href="' + pageBase.replace(/"/g, '&quot;') + '">';
+  // With <base> pointing at storage, links would leave this page: "#..."
+  // links (common in prototypes) stay here, and links to another page of
+  // the prototype go through this loader again. Other links work normally.
+  document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button !== 0) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a || (a.target && a.target !== '_self')) return;
+    var raw = a.getAttribute('href') || '';
+    if (raw.charAt(0) === '#') {
+      e.preventDefault();
+      if (raw.length > 1) location.hash = raw; else history.replaceState(null, '', self + location.search);
+      return;
+    }
+    var abs = a.href;
+    if (abs.indexOf(base) !== 0) return;
+    var rest = abs.slice(base.length);
+    var hash = rest.indexOf('#') >= 0 ? rest.slice(rest.indexOf('#')) : '';
+    var path = decodeURIComponent(rest.split('#')[0].split('?')[0]);
+    if (!/\.html?$/i.test(path) && path !== '' && path.slice(-1) !== '/') return;
+    if (path === '' || path.slice(-1) === '/') path += 'index.html';
+    e.preventDefault();
+    location.href = self + '?p=' + encodeURIComponent(name) + (path === 'index.html' ? '' : '&f=' + encodeURIComponent(path)) + hash;
+  }, true);
+  // Before anything that loads a file: right after <head>, or at the start.
+  if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, function (h) { return h + baseTag; });
+  else html = baseTag + html;
+  document.write(html);
+})();
+</script>
+</head>

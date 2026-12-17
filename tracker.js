@@ -86,7 +86,15 @@
     function locPath() {
       try {
         var l = win.location;
-        return fullUrl ? l.origin + l.pathname : l.pathname;
+        var path = fullUrl ? l.origin + l.pathname : l.pathname;
+        // A prototype uploaded from the dashboard is shown by upload.html
+        // (?p=<name>, &f=<page>): those say which prototype and page this
+        // is. Other query parameters (e.g. a restart's cache-buster) don't.
+        if (/\/upload\.html$/.test(l.pathname)) {
+          var q = new URLSearchParams(l.search);
+          path += '?p=' + encodeURIComponent(q.get('p') || '') + (q.get('f') ? '&f=' + encodeURIComponent(q.get('f')) : '');
+        }
+        return path;
       } catch (e) { return ''; }
     }
     function locHash() {
