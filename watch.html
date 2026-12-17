@@ -42,6 +42,31 @@ function saveIndicator() {
 const exportMode = params.get('export') === '1';
 // Pages that must never change the session: hidden export frames and observers.
 const noWrites = exportMode || viewOnly;
+
+// "I'm running this session": a researcher dashboard opened on a session it
+// didn't start shows it with the controls that reach the participant's
+// phone (prototype, restart, let someone else join, show taps) switched
+// off, so a colleague who opens the project can't change the test by
+// accident. One click unlocks them; this browser then remembers it.
+let hasDeletedCol = false;
+let hasReasonCol = false;
+function notDeleted(q) { return hasDeletedCol ? q.is('deleted_at', null) : q; }
+
+function runningKey(id) { return 'uxlt-running-' + id; }
+function markRunning(id) { try { localStorage.setItem(runningKey(id), '1'); } catch (e) {} }
+let controlsLocked = !noWrites && !!sessionId && (function () {
+  try { return localStorage.getItem(runningKey(sessionId)) !== '1'; } catch (e) { return false; }
+})();
+function applyLock() {
+  ['srcSelect', 'restartBtn', 'releaseBtn', 'showTapChk', 'endBtn'].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = controlsLocked;
+  });
+  ['runBtn', 'watchBadge'].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = !controlsLocked;
+  });
+}
 let cachedProtoList = null;
 
 function hexToRgb(hex) {
@@ -68,7 +93,12 @@ function describeScreen(screenId) {
   const s = String(screenId);
   const scrollMatch = /~~scroll:(\d+)/.exec(s);
   const base = basename(s.split('~~')[0].split('#state:')[0]);
-  if (scrollMatch) return base + ' (scrolled, section ' + scrollMatch[1] + ')';
+  const cm = /~~carousel:([^~#]+)/.exec(s);
+  const moved = cm ? cm[1].split('.') : [];
+  const carousel = !moved.length ? '' : moved.length === 1
+    ? ', carousel at ' + moved[0].split('-').pop() : ', ' + moved.length + ' carousels moved';
+  if (scrollMatch) return base + ' (scrolled, section ' + scrollMatch[1] + carousel + ')';
+  if (carousel) return base + ' (' + carousel.slice(2) + ')';
   if (s.indexOf('#state:') !== -1) return base + ' (state)';
   return base;
 }
@@ -175,6 +205,14 @@ async function init() {
   } catch (e) {
     app.innerHTML = '<div class="panel"><h1>Could not connect</h1><p>Check supabase-config.js has real values.</p></div>';
     return;
+  }
+  // Before the deleted_at column is added (README), lists aren't filtered
+  // and Delete explains what's missing, instead of every list failing.
+  {
+    const probe = await supabase.from('sessions').select('deleted_at').limit(1);
+    hasDeletedCol = !probe.error;
+    const probe2 = hasDeletedCol ? await supabase.from('sessions').select('deleted_reason').limit(1) : { error: true };
+    hasReasonCol = !probe2.error;
   }
 
   if (observeProject) {
@@ -303,6 +341,12 @@ let lastRestartWrite = null;  // restart this dashboard last sent
 let lastRestartSeen = null;
 let showTapOnTester = false;
 let testerId = null;
+// tester_id set to this marks a session the researcher ended: nobody can
+// claim it (the claim needs tester_id to be empty) and the participant's
+// screen shows "Session ended". "Reopen" empties it again.
+const ENDED = '__ended__';
+function participantJoined() { return !!testerId && testerId !== ENDED; }
+function sessionEnded() { return testerId === ENDED; }
 let sessionLabel = '';
 let sessionProject = '';
 let sessionParticipant = '';
@@ -325,7 +369,11 @@ function updateTesterStatus() {
     el.textContent = 'Participant lock off';
     el.title = 'The database needs the tester_id column (see README).';
     el.className = 'status-pill';
-  } else if (testerId) {
+  } else if (sessionEnded()) {
+    el.textContent = '■ Session ended';
+    el.title = 'Nobody can join with this session\'s link. Use "Reopen session" to let a participant in again.';
+    el.className = 'status-pill';
+  } else if (participantJoined()) {
     el.textContent = '● Participant joined';
     el.title = 'This session is locked to the participant\'s device; anyone else opening the link is turned away.';
     el.className = 'status-pill joined';
@@ -334,7 +382,9 @@ function updateTesterStatus() {
     el.title = 'The first person to open the participant link gets this session.';
     el.className = 'status-pill';
   }
-  if (btn) btn.hidden = !(testerId && sessionColumns && !viewOnly);
+  if (btn) btn.hidden = !(participantJoined() && sessionColumns && !viewOnly);
+  const endBtn = document.getElementById('endBtn');
+  if (endBtn) endBtn.textContent = sessionEnded() ? 'Reopen session' : 'End session';
 }
 
 function displayName(r) {
@@ -392,8 +442,8 @@ async function downloadProjectZip(supabase, projectName) {
   say('Finding sessions…');
   try {
     const pattern = project.replace(/([\\%_])/g, '\\$1');
-    const { data, error } = await supabase.from('sessions')
-      .select('id,created_at,label,participant,project,all:events(count)').ilike('project', pattern)
+    const { data, error } = await notDeleted(supabase.from('sessions')
+      .select('id,created_at,label,participant,project,all:events(count)').ilike('project', pattern))
       .order('created_at', { ascending: true });
     if (error) throw error;
     const sessions = (data || []).filter(function (r) { return r.all && r.all[0] && r.all[0].count > 0; });
@@ -492,12 +542,12 @@ function openDialog(html) {
 function likeExact(text) { return String(text).replace(/([\\%_])/g, '\\$1'); }
 
 async function latestSessionOf(supabase, project) {
-  const { data } = await supabase.from('sessions').select('id').ilike('project', likeExact(project))
+  const { data } = await notDeleted(supabase.from('sessions').select('id').ilike('project', likeExact(project)))
     .order('created_at', { ascending: false }).limit(1);
   return data && data.length ? data[0].id : null;
 }
 async function listProjects(supabase) {
-  const { data } = await supabase.from('sessions').select('project,created_at').not('project', 'is', null)
+  const { data } = await notDeleted(supabase.from('sessions').select('project,created_at').not('project', 'is', null))
     .order('created_at', { ascending: false }).limit(2000);
   const seen = new Map();
   (data || []).forEach(function (r) {
@@ -523,6 +573,7 @@ async function startSession(supabase, project, participant, src) {
     label: autoName(project, participant), src: src || null
   });
   if (res.error) throw res.error;
+  markRunning(code);
   location.href = pageUrl('watch.html', { session: code });
 }
 
@@ -621,6 +672,7 @@ async function renderSidebar(supabase) {
 
   let q = supabase.from('sessions').select('id,created_at,label,participant,project,src,tester_id,all:events(count),taps:events(count),navs:events(screen_id,t)')
     .eq('taps.type', 'tap').eq('navs.type', 'nav').order('t', { referencedTable: 'navs' });
+  q = notDeleted(q);
   q = legacy ? q.is('project', null).order('created_at', { ascending: false }).limit(300)
              : q.ilike('project', likeExact(sidebarMode)).order('created_at', { ascending: true });
   const { data, error } = await q;
@@ -646,12 +698,27 @@ async function renderSidebar(supabase) {
     '<ul class="plist">' + rows.map(function (r) {
       const here = r.id === sessionId;
       const when = new Date(r.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
-      const meta = here ? (testerId ? 'live' : 'this session') : (count(r, 'taps') + ' taps · ' + when);
+      const meta = here ? (sessionEnded() ? 'ended' : participantJoined() ? 'live' : 'this session') : (count(r, 'taps') + ' taps · ' + when);
       return '<li><button class="prow' + (here ? ' current' : '') + '" data-id="' + escapeHtml(r.id) + '">' +
         '<span class="pmain"><span class="pname">' + escapeHtml(displayName(r)) + '</span>' +
         (r.protos.length ? '<span class="pproto" title="Prototypes seen">' + escapeHtml(r.protos.join(', ')) + '</span>' : '') +
         '</span><span class="pmeta">' + escapeHtml(meta) + '</span></button></li>';
     }).join('') + '</ul>';
+
+  // Deleted (hidden) participants of this project, with why, to restore.
+  let deleted = [];
+  if (hasDeletedCol && !viewOnly) {
+    let dq = supabase.from('sessions').select('id,created_at,label,participant,project' + (hasReasonCol ? ',deleted_reason' : '')).not('deleted_at', 'is', null);
+    dq = legacy ? dq.is('project', null) : dq.ilike('project', likeExact(sidebarMode));
+    const dres = await dq.order('created_at', { ascending: true });
+    deleted = dres.data || [];
+  }
+  const deletedHtml = !deleted.length ? '' :
+    '<details class="deleted-list"><summary>Deleted (' + deleted.length + ')</summary><ul class="plist">' + deleted.map(function (r) {
+      return '<li class="drow"><span class="pmain"><span class="pname">' + escapeHtml(displayName(r)) + '</span>' +
+        (r.deleted_reason ? '<span class="pproto">' + escapeHtml(r.deleted_reason) + '</span>' : '') + '</span>' +
+        '<button class="link-btn" data-restore="' + escapeHtml(r.id) + '">Restore</button></li>';
+    }).join('') + '</ul></details>';
 
   side.innerHTML =
     '<div class="side-label">Project</div>' + picker +
@@ -665,9 +732,21 @@ async function renderSidebar(supabase) {
         ? '<p class="muted small">Pick or create a project to start a participant.</p>' +
           (!sessionProject ? '<button class="ghost wide" id="moveCurrentBtn">Move this session to a project</button>' : '')
         : '<button class="wide" id="nextParticipantBtn">+ Next participant</button>') +
-      '<button class="link-btn" id="releaseBtn" hidden title="The current participant\'s screen stops; the next person to open the link takes the session.">Let someone else join</button>');
+      (sessionColumns ? '<button class="ghost wide" id="endBtn" title="The participant\'s screen shows &quot;Session ended&quot; and nobody can join with this link any more. Everything recorded stays."></button>' : '') +
+      '') +
+    deletedHtml;
 
   updateTesterStatus();
+  side.querySelectorAll('[data-restore]').forEach(function (b) {
+    b.addEventListener('click', async function () {
+      const patch = { deleted_at: null };
+      if (hasReasonCol) patch.deleted_reason = null;
+      const res = await supabase.from('sessions').update(patch).eq('id', b.dataset.restore);
+      if (res.error) { console.warn(res.error); toast('Could not restore. Try again.'); return; }
+      toast('Restored');
+      renderSidebar(supabase);
+    });
+  });
   side.querySelectorAll('.prow').forEach(function (b) {
     b.addEventListener('click', function () {
       if (b.dataset.id === sessionId) { closeReview(); return; }
@@ -692,23 +771,29 @@ async function renderSidebar(supabase) {
     // here, open it in a new tab so this session keeps running.
     const id = await latestSessionOf(supabase, v);
     if (!id) return;
-    if (testerId) { window.open(pageUrl('watch.html', { session: id }), '_blank', 'noopener'); pickerEl.value = legacy ? '__none__' : sidebarMode; }
+    if (participantJoined()) { window.open(pageUrl('watch.html', { session: id }), '_blank', 'noopener'); pickerEl.value = legacy ? '__none__' : sidebarMode; }
     else location.href = pageUrl('watch.html', { session: id });
   });
   const nextBtn = document.getElementById('nextParticipantBtn');
   if (nextBtn) nextBtn.addEventListener('click', function () { nextParticipantDialog(supabase, rows); });
   const moveBtn = document.getElementById('moveCurrentBtn');
   if (moveBtn) moveBtn.addEventListener('click', function () { moveToProjectDialog(supabase, { id: sessionId, participant: sessionParticipant, label: sessionLabel }); });
-  const releaseBtn = document.getElementById('releaseBtn');
-  if (releaseBtn) {
-    releaseBtn.hidden = !(testerId && sessionColumns);
-    releaseBtn.addEventListener('click', function () {
-      if (!confirm('Let someone else join this session?\n\nThe current participant\'s screen will stop and they\'ll see a "handed to another participant" message. Their taps so far stay in this session.')) return;
-      supabase.from('sessions').update({ tester_id: null }).eq('id', sessionId).then(function (res) {
-        if (res.error) { console.warn(res.error); return; }
-        testerId = null;
+  const endBtn = document.getElementById('endBtn');
+  if (endBtn) {
+    endBtn.disabled = controlsLocked;
+    endBtn.addEventListener('click', function () {
+      const reopen = sessionEnded();
+      const ok = reopen
+        ? confirm('Reopen this session?\n\nThe next person to open the participant link joins it.')
+        : confirm('End this session?\n\nThe participant\'s screen shows "Session ended" and nobody can join with this link any more. Everything recorded stays, and you can reopen it later.');
+      if (!ok) return;
+      const value = reopen ? null : ENDED;
+      supabase.from('sessions').update({ tester_id: value }).eq('id', sessionId).then(function (res) {
+        if (res.error) { console.warn(res.error); toast('Could not update the session. Try again.'); return; }
+        testerId = value;
         updateTesterStatus();
         renderSidebar(supabase);
+        toast(reopen ? 'Session reopened' : 'Session ended');
       });
     });
   }
@@ -724,7 +809,7 @@ function nextParticipantDialog(supabase, rows) {
     '<h2>Next participant</h2>' +
     '<p class="muted small">Starts a new session in ' + escapeHtml(sessionProject) + ' with the same prototype. It gets its own participant link.</p>' +
     '<label class="field">Participant<input id="nxName" maxlength="80" value="' + escapeHtml(suggestParticipant(rows)) + '"></label>' +
-    (testerId ? '<p class="note">The current participant is still connected. Their session is saved and stays in the list.</p>' : '') +
+    (participantJoined() ? '<p class="note">The current participant is still connected. Their session is saved and stays in the list.</p>' : '') +
     '<div class="form-error" id="nxError" role="alert"></div>' +
     '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button id="nxStart">Start</button></div>');
   const input = d.el.querySelector('#nxName');
@@ -744,7 +829,8 @@ function renameDialog(supabase, r, after) {
     '<h2>Rename</h2>' +
     '<label class="field">Participant<input id="rnName" maxlength="80" value="' + escapeHtml(r.participant || '') + '"></label>' +
     '<div class="form-error" id="rnError" role="alert"></div>' +
-    '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button id="rnSave">Save</button></div>');
+    '<div class="dialog-actions"><button class="link-btn danger-link" id="rnDelete">Delete participant&hellip;</button><span class="spacer"></span><button class="ghost" data-close>Cancel</button><button id="rnSave">Save</button></div>');
+  d.el.querySelector('#rnDelete').addEventListener('click', function () { d.close(); deleteDialog(supabase, r); });
   const input = d.el.querySelector('#rnName');
   input.addEventListener('keydown', function (e) { if (e.key === 'Enter') d.el.querySelector('#rnSave').click(); });
   d.el.querySelector('#rnSave').addEventListener('click', async function () {
@@ -757,6 +843,46 @@ function renameDialog(supabase, r, after) {
     d.close();
     renderSidebar(supabase);
     if (after) after(name);
+  });
+}
+// "Deletes" a participant after asking: the session is marked deleted
+// (deleted_at) and disappears from every list, zip and project, but its
+// data stays in the database, so a mistake can still be undone there
+// (set deleted_at back to null). The public page can't destroy data.
+function deleteDialog(supabase, r) {
+  const name = r.participant || r.label || r.id;
+  const live = r.id === sessionId && participantJoined();
+  const d = openDialog(
+    '<h2>Delete ' + escapeHtml(name) + '?</h2>' +
+    '<p>They disappear from the project, the participant list and downloads, with all their taps and heatmaps. You can restore them from "Deleted" at the bottom of the list.</p>' +
+    '<label class="field">Reason<select id="dlReason"><option>No-show</option><option>Test session</option><option>Other</option></select></label>' +
+    '<label class="field">Note (optional)<input id="dlNote" maxlength="200" placeholder="e.g. joined late, wrong prototype"></label>' +
+    (live ? '<p class="form-error">This participant is connected right now. Their screen will stop recording.</p>' : '') +
+    '<div class="form-error" id="dlError" role="alert"></div>' +
+    '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button class="danger" id="dlGo">Delete</button></div>');
+  d.el.querySelector('#dlGo').addEventListener('click', async function () {
+    const btn = this, err = d.el.querySelector('#dlError');
+    btn.disabled = true;
+    const reason = d.el.querySelector('#dlReason').value;
+    const note = d.el.querySelector('#dlNote').value.trim();
+    const patch = { deleted_at: new Date().toISOString() };
+    if (hasReasonCol) patch.deleted_reason = note ? reason + ': ' + note : reason;
+    const se = await supabase.from('sessions').update(patch).eq('id', r.id).select('id');
+    if (se.error || !se.data || !se.data.length) {
+      console.warn('Delete failed', se.error || 'no row updated');
+      err.textContent = se.error && /deleted_at/.test(se.error.message || '') ? 'Deleting needs a database update first (see README, \"deleting participants\").' : 'Could not delete. Try again.';
+      btn.disabled = false;
+      return;
+    }
+    d.close();
+    toast(name + ' deleted');
+    if (r.id === sessionId) {
+      const next = sessionProject ? await latestSessionOf(supabase, sessionProject) : null;
+      location.href = next ? pageUrl('watch.html', { session: next }) : pageUrl('watch.html', {});
+      return;
+    }
+    closeReview();
+    renderSidebar(supabase);
   });
 }
 async function moveToProjectDialog(supabase, r) {
@@ -824,7 +950,7 @@ function openReview(supabase, id) {
       '<div class="muted small">' + escapeHtml(when) + ' · ' + escapeHtml(r.id) + '</div>' +
       '<div class="muted small" id="rvProtos"></div></div>' +
       '<span class="spacer"></span>' +
-      (viewOnly ? '' : '<button class="ghost" id="rvRename">Rename</button>' + (!r.project ? '<button class="ghost" id="rvMove">Move to project</button>' : '')) +
+      (viewOnly ? '' : '<button class="ghost" id="rvRename">Rename</button>' + (!r.project ? '<button class="ghost" id="rvMove">Move to project</button>' : '') + '<button class="ghost danger-ghost" id="rvDelete">Delete</button>') +
       '<a class="btn ghost" href="' + escapeHtml(sessionWatchLink(r.id)) + '" target="_blank" rel="noopener">Open in new tab &#x2197;</a>' +
       '<button class="icon-btn" id="rvClose" aria-label="Close">&times;</button>' +
     '</div>' +
@@ -842,6 +968,8 @@ function openReview(supabase, id) {
   if (rn) rn.addEventListener('click', function () {
     renameDialog(supabase, r, function (name) { r.participant = name; panel.querySelector('.review-title').textContent = name; });
   });
+  const dl = panel.querySelector('#rvDelete');
+  if (dl) dl.addEventListener('click', function () { deleteDialog(supabase, r); });
   const mv = panel.querySelector('#rvMove');
   if (mv) mv.addEventListener('click', function () { moveToProjectDialog(supabase, r); });
 
@@ -918,7 +1046,10 @@ async function render(supabase) {
         '<span class="muted small" id="titleSub"></span>' +
       '</div>' +
       '<span class="status-pill" id="testerStatus"></span>' +
-      (viewOnly ? '<span class="badge">Observer view</span>' : '') +
+      (viewOnly ? '' : '<button class="ghost small-btn" id="releaseBtn" hidden title="Disconnects the device that has this session, so the participant can open the link again (for example after &quot;someone else is already taking part&quot;)">Reset connection</button>') +
+      (viewOnly ? '<span class="badge">Observer view</span>' :
+        '<span class="badge" id="watchBadge" hidden title="The controls that change the participant\'s screen are off, so you can\'t change the test by accident.">Watching</span>' +
+        '<button id="runBtn" hidden title="Turns on the prototype, restart and participant controls for this session in this browser">I\'m running this session</button>') +
       '<span class="spacer"></span>' +
       '<label class="proto-field"><span class="pop-label">Prototype</span>' +
       (viewOnly
@@ -979,6 +1110,25 @@ async function render(supabase) {
   updateTitle();
   updateTesterStatus();
   renderSidebar(supabase);
+  const releaseBtn = document.getElementById('releaseBtn');
+  if (releaseBtn) releaseBtn.addEventListener('click', function () {
+    if (!confirm('Reset the connection?\n\nThe device that has this session now is disconnected and shows "Session ended". The next device to open the participant link joins. Use this when the participant sees "someone else is already taking part", or switches phone. Everything recorded stays.')) return;
+    supabase.from('sessions').update({ tester_id: null }).eq('id', sessionId).then(function (res) {
+      if (res.error) { console.warn(res.error); toast('Could not reset. Try again.'); return; }
+      testerId = null;
+      updateTesterStatus();
+      renderSidebar(supabase);
+      toast('Connection reset. The participant can open the link again.');
+    });
+  });
+  applyLock();
+  const runBtn = document.getElementById('runBtn');
+  if (runBtn) runBtn.addEventListener('click', function () {
+    controlsLocked = false;
+    markRunning(sessionId);
+    applyLock();
+    toast('Controls on. You can change the prototype and restart it.');
+  });
 
   // Narrow windows: the sidebar is a drawer.
   document.getElementById('sideToggle').addEventListener('click', function () {
@@ -1355,7 +1505,7 @@ async function render(supabase) {
     // state gets replayed directly by the caller instead.
     // ('#state:' = pure-JS visibility toggle fallback; '~~scroll:' = a
     // scroll-depth "page" within the same real screen - see play.html.)
-    if (screenId.indexOf('#state:') !== -1 || screenId.indexOf('~~scroll:') !== -1) return false;
+    if (screenId.indexOf('#state:') !== -1 || screenId.indexOf('~~') !== -1) return false;
 
     mirrorReady = false;
     pendingReplays = [];
@@ -1435,7 +1585,7 @@ async function render(supabase) {
     // from the entry page instead, then replay the taps/scrolls that got
     // there the first time, once it's loaded.
     const group = ensureGroup(screenId);
-    const isSynthetic = screenId.indexOf('#state:') !== -1 || screenId.indexOf('~~scroll:') !== -1;
+    const isSynthetic = screenId.indexOf('#state:') !== -1 || screenId.indexOf('~~') !== -1;
     // A state of an earlier prototype starts from where the participant
     // entered that prototype, not from the one chosen now.
     const entry = (protoSrc && screenPrototype(resolveHref(protoSrc)).key === screenPrototype(screenId).key) ? protoSrc : group.firstScreen.split('~~')[0].split('#state:')[0];
