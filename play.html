@@ -13,11 +13,15 @@
   #startOverlay{position:fixed;inset:0;z-index:200;display:flex;align-items:center;justify-content:center;background:#111;}
   #startBtn{padding:16px 30px;font-size:1rem;font-weight:700;border:none;border-radius:12px;
             background:#5b5bd6;color:#fff;cursor:pointer;font-family:-apple-system,BlinkMacSystemFont,sans-serif;}
+  #previewBar{position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:150;display:none;
+              background:rgba(29,29,31,0.85);color:#fff;font:600 12px -apple-system,BlinkMacSystemFont,sans-serif;
+              padding:6px 12px;border-radius:999px;pointer-events:none;}
 </style>
 </head>
 <body>
 <div id="msg"></div>
 <div id="startOverlay"><button id="startBtn">Tap to begin</button></div>
+<div id="previewBar">Preview: nothing is recorded</div>
 <div id="stage">
   <iframe id="protoFrame"></iframe>
 </div>
@@ -34,6 +38,9 @@ const sessionId = params.get('session');
 // dashboard), it's looked up from the session's own row instead, and can
 // arrive later too if the organizer hasn't picked one yet.
 let src = params.get('src') || null;
+// preview=1: the researcher checking what the participant sees. Doesn't
+// take the session, record anything or send live state.
+const preview = params.get('preview') === '1';
 
 const msgEl = document.getElementById('msg');
 function fail(text) {
@@ -55,7 +62,32 @@ if (!sessionId) {
   init();
 }
 
+// Only one tab per device may take part: a second tab of the same browser
+// would share this device's claim and record every tap twice.
+function otherTabOpen() {
+  if (preview || !window.BroadcastChannel) return Promise.resolve(false);
+  const ch = new BroadcastChannel('uxlt-play-' + sessionId);
+  return new Promise(function (resolve) {
+    let answered = false;
+    ch.onmessage = function (e) {
+      if (e.data === 'here') { answered = true; ch.close(); resolve(true); }
+    };
+    ch.postMessage('ping');
+    setTimeout(function () {
+      if (answered) return;
+      // This tab is the one taking part now: answer later tabs.
+      ch.onmessage = function (e) { if (e.data === 'ping') ch.postMessage('here'); };
+      resolve(false);
+    }, 400);
+  });
+}
+
 async function init() {
+  if (await otherTabOpen()) {
+    fail('This session is already open in another tab on this device. Close this tab and go back to the other one.');
+    return;
+  }
+  if (preview) document.getElementById('previewBar').style.display = 'block';
   let supabase;
   try {
     supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
@@ -82,11 +114,15 @@ async function init() {
     testerId = Math.random().toString(36).slice(2) + Date.now().toString(36);
     try { localStorage.setItem(claimKey, testerId); } catch (e) {}
   }
-  await supabase.from('sessions').upsert({ id: sessionId, status: 'active' });
-  const claim = await supabase.from('sessions').update({ tester_id: testerId })
-    .eq('id', sessionId).is('tester_id', null).select('tester_id');
   let lockEnabled = true;
-  if (claim.error) {
+  const claim = preview ? { data: [{}] } : await (async function () {
+    await supabase.from('sessions').upsert({ id: sessionId, status: 'active' });
+    return supabase.from('sessions').update({ tester_id: testerId })
+      .eq('id', sessionId).is('tester_id', null).select('tester_id');
+  })();
+  if (preview) {
+    lockEnabled = false;
+  } else if (claim.error) {
     // No tester_id column yet (database not updated): run without the lock
     // rather than not at all.
     lockEnabled = false;
@@ -106,6 +142,7 @@ async function init() {
   }
 
   function reportDeviceSize() {
+    if (preview) return;
     supabase.from('sessions').update({ w: window.innerWidth, h: window.innerHeight }).eq('id', sessionId).then(function () {});
   }
   reportDeviceSize();
@@ -122,14 +159,18 @@ async function init() {
   // organizer can flip this on from the dashboard (live, mid-session) for
   // cases where it helps to have the tester see their own taps too.
   let showTapIndicator = false;
+  let lastRestartAt = null;
 
   // The prototype itself lives in the sessions row, not necessarily the
   // URL - look it up if it wasn't given directly. Also pick up the
   // tap-indicator preference from the same row.
   try {
-    const { data } = await supabase.from('sessions').select('src, show_tap').eq('id', sessionId).single();
+    const { data } = await supabase.from('sessions').select('src, show_tap, restart_at').eq('id', sessionId).single();
     if (!src && data && data.src) src = data.src;
     if (data) showTapIndicator = !!data.show_tap;
+    // Remember the last restart already done, so an unrelated change to the
+    // session (a rename, the tap indicator) doesn't restart the prototype.
+    if (data && data.restart_at != null) lastRestartAt = data.restart_at;
   } catch (e) {}
 
   // `sel` (the tapped element's path) needs a `sel` column on the events
@@ -137,6 +178,7 @@ async function init() {
   // without it - taps are then replayed by screen position only, as before.
   let selColumn = true;
   function logEvent(evt) {
+    if (preview) return;
     const row = {
       session_id: sessionId,
       t: evt.t || Date.now(),
@@ -162,6 +204,7 @@ async function init() {
   let liveQueue = [];
   const live = supabase.channel('live-' + sessionId, { config: { broadcast: { self: false } } });
   function sendState(msg) {
+    if (preview) return;
     if (!liveReady) { liveQueue.push(msg); if (liveQueue.length > 200) liveQueue.shift(); return; }
     live.send({ type: 'broadcast', event: 'state', payload: msg });
   }
@@ -173,7 +216,7 @@ async function init() {
     if (win) window.__uxlt.fullState(win).forEach(sendState);
     else postToFrame({ cmd: 'stateRequest' });
   }
-  live
+  if (!preview) live
     .on('broadcast', { event: 'state-request' }, sendFullState)
     .subscribe(function (status) {
       if (status !== 'SUBSCRIBED') return;
@@ -233,7 +276,6 @@ async function init() {
   // organizer switching to a different prototype mid-session (or choosing
   // one for the first time, if this link was opened before they had), and
   // the tap-indicator toggle - all come through the same sessions row.
-  let lastRestartAt = null;
   supabase
     .channel('session-ctl-' + sessionId)
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'sessions', filter: 'id=eq.' + sessionId }, function (payload) {

@@ -14,17 +14,28 @@ follow html prototypes with live heatmaps
   Known limit: heatmap PNGs for these show the tap dots on white, not the page (the browser won't let the dashboard read another site's page).
   Step-by-step instructions, including ways to add the line without editing every page: [TRACKER-SETUP.md](TRACKER-SETUP.md).
 
-## Sessions
+## Running a test
 
-- **One participant per session.** The first device to open the tester link gets the session; anyone else opening the same link is told it's already in use. The same device can reload and get back in. If the participant has to switch device, click **Let someone else join** on the dashboard: the current device is told the session was handed over and stops recording, and the next one to open the link takes it.
-- **Past sessions.** Starting a new session never loses the old one: the dashboard lists every past session with taps, one table per prototype, sorted by participant. Each row shows the session's name, start time and tap count, and opens the session in a new tab with its heatmaps and data. Tick "Only sessions opened in this browser" to hide colleagues' sessions.
-- **Session names.** Fill in **Project** and **Participant** at the top of the dashboard and the session is named "Project – Participant" automatically. Type in **Session name**, or click **Rename** in Past sessions, to give it any other name; after a manual rename the name no longer follows the two fields. **Start new session** keeps the project, so only the participant needs filling in.
+1. Open the dashboard (`watch.html`). Pick a project, or create one with its name, the first participant and the prototype.
+2. **Share → Participant link** (or its QR code) goes to the participant. **Preview as participant** shows you what they'll see without taking the session or recording anything.
+3. Watch the live mirror in the middle; stats and heatmaps build up on the right. Switch prototype or **Restart prototype** from the top bar.
+4. **+ Next participant** (sidebar) starts the next session in the same project with the same prototype. Each participant gets their own link.
+
+The dashboard: a top bar (participant name, status, prototype, restart, Share, settings), the project's participants on the left, the live mirror in the middle (always visible, sized to the participant's phone) and stats plus heatmaps on the right (the only part that scrolls; sort them first-to-latest or latest-first). Click a past participant to review their stats and heatmaps in a popup without leaving the live session. On narrow windows the sidebar folds behind the ☰ button.
+
+## Sessions and projects
+
+- **Every session belongs to a project.** Sessions from before projects existed are under "Sessions before projects" in the project picker; open one and use **Move to project** to file it.
+- **Names.** A session is named after its participant. Click the name in the top bar (or **Rename** in a past session's popup) to change it.
+- **One participant per session.** The first device to open the participant link gets the session; anyone else is told it's in use. The same device can reload and get back in, but a second tab on that device is turned away (it would record every tap twice). If the participant has to switch device, click **Let someone else join** in the sidebar.
+- **Observers.** **Share → Observer link** opens a view-only dashboard (mirror, stats, heatmaps; no prototype switching, restart, renaming or handing over). For a project it follows along to each new participant automatically. Any number of people can watch. It isn't access control: there's no login, so anyone with a link can open the full dashboard.
+- **Several dashboards at once.** If another dashboard changes the prototype or restarts it, everyone watching sees a short notice.
 
 ## Downloads
 
-- **Export raw data (CSV)**: one row per event (screen change, tap, scroll) with the session code, project, participant, session name, screen, position, whether the tap hit something tappable, the tapped element and the time. Files from several sessions can be pasted into one sheet.
-- **Download all heatmaps (zip)**: every screen of the session as a PNG (the screen at the tester's device size with the taps on top) plus the session's CSV.
-- **Download project (zip)**: every session with the same Project name, one folder per participant (a participant with several sessions gets a subfolder per session), each with its PNGs and CSV, plus `all-events.csv` with everything together. Each session is drawn in the background, which takes a few seconds per session.
+- **CSV** (heatmaps header): one row per event (screen change, tap, scroll) with the session code, project, participant, session name, screen, position, whether the tap hit something tappable, the tapped element and the time. Files from several sessions can be pasted into one sheet.
+- **Download zip** (heatmaps header): every screen of the session as a PNG (the screen at the participant's device size with the taps on top) plus the CSV.
+- **Project zip** (⤓ next to Participants): every session of the project, one folder per participant (several sessions for one participant get a subfolder each), each with its PNGs and CSV, plus `all-events.csv` with everything together. Each session is drawn in the background, a few seconds each.
 
 ## What the live mirror reproduces
 
