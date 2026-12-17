@@ -21,17 +21,27 @@ import JSZip from 'https://esm.sh/jszip@3.10.1';
 const app = document.getElementById('app');
 const params = new URLSearchParams(location.search);
 
-let sessionId = params.get('session') || genCode();
+// observe=<project>: view-only, follows that project's newest session.
+// view=1: view-only on one session. Both are what the "Observer link" opens.
+const observeProject = params.get('observe') || '';
+const viewOnly = params.get('view') === '1' || !!observeProject;
+let sessionId = params.get('session') || '';
 let protoSrc = params.get('src') || '';
 let W = Number(params.get('w')) || 430;
 let H = Number(params.get('h')) || 900;
-let rippleSize = Number(params.get('rs')) || 34;
-let rippleColor = params.get('rc') || '#ff4040';
-let rippleDuration = Number(params.get('rd')) || 800;
-let showQr = params.get('qr') === '1';
+// Tap indicator look: a personal preference, kept in this browser.
+const savedIndicator = (function () { try { return JSON.parse(localStorage.getItem('uxlt-indicator') || '{}'); } catch (e) { return {}; } })();
+let rippleSize = Number(params.get('rs')) || savedIndicator.rs || 34;
+let rippleColor = params.get('rc') || savedIndicator.rc || '#ff4040';
+let rippleDuration = Number(params.get('rd')) || savedIndicator.rd || 800;
+function saveIndicator() {
+  try { localStorage.setItem('uxlt-indicator', JSON.stringify({ rs: rippleSize, rc: rippleColor, rd: rippleDuration })); } catch (e) {}
+}
 // export=1: this page was opened in a hidden frame by "Download project"
 // only to draw this session's heatmaps - no side effects, no live channels.
 const exportMode = params.get('export') === '1';
+// Pages that must never change the session: hidden export frames and observers.
+const noWrites = exportMode || viewOnly;
 let cachedProtoList = null;
 
 function hexToRgb(hex) {
@@ -63,43 +73,32 @@ function describeScreen(screenId) {
   return base;
 }
 
-// The prototype (`src`) is no longer part of either link's URL - it lives
-// in the sessions row instead (see switchPrototype() below), so a tester
-// link keeps working even if you change prototype after sharing it.
+// The page URL only says which session (or project, for observers) this
+// is. The prototype lives in the sessions row (see switchPrototype()), so a
+// tester link keeps working even if you change prototype after sharing it.
 function syncUrl() {
+  if (exportMode) return;
   const u = new URL(location.href);
-  u.searchParams.set('session', sessionId);
-  u.searchParams.delete('src');
-  u.searchParams.delete('project');
-  u.searchParams.set('w', W);
-  u.searchParams.set('h', H);
-  u.searchParams.set('rs', rippleSize);
-  u.searchParams.set('rc', rippleColor);
-  u.searchParams.set('rd', rippleDuration);
-  u.searchParams.set('qr', showQr ? '1' : '0');
+  ['src', 'w', 'h', 'rs', 'rc', 'rd', 'qr', 'project'].forEach(function (k) { u.searchParams.delete(k); });
+  if (!observeProject && sessionId) u.searchParams.set('session', sessionId);
   history.replaceState(null, '', u.toString());
 }
 syncUrl();
 
-function playLink() {
+function pageUrl(file, query) {
   const u = new URL(location.href);
-  u.pathname = u.pathname.replace(/watch\.html$/, 'play.html');
+  u.pathname = u.pathname.replace(/[^/]*$/, file);
   u.search = '';
-  u.searchParams.set('session', sessionId);
+  Object.keys(query).forEach(function (k) { u.searchParams.set(k, query[k]); });
   return u.toString();
 }
-function watchLink() {
-  const u = new URL(location.href);
-  u.search = '';
-  u.searchParams.set('session', sessionId);
-  u.searchParams.set('w', W);
-  u.searchParams.set('h', H);
-  u.searchParams.set('rs', rippleSize);
-  u.searchParams.set('rc', rippleColor);
-  u.searchParams.set('rd', rippleDuration);
-  u.searchParams.set('qr', showQr ? '1' : '0');
-  return u.toString();
+function playLink() { return pageUrl('play.html', { session: sessionId }); }
+function previewLink() { return pageUrl('play.html', { session: sessionId, preview: '1' }); }
+// View-only. With a project it follows the project to each new participant.
+function observerLink() {
+  return sessionProject ? pageUrl('watch.html', { observe: sessionProject }) : pageUrl('watch.html', { session: sessionId, view: '1' });
 }
+function sessionWatchLink(id) { return pageUrl('watch.html', viewOnly ? { session: id, view: '1' } : { session: id }); }
 function resolveHref(p) {
   if (!p) return 'about:blank';
   if (/^https?:\/\//.test(p)) return p;
@@ -150,7 +149,24 @@ async function init() {
     app.innerHTML = '<div class="panel"><h1>Could not connect</h1><p>Check supabase-config.js has real values.</p></div>';
     return;
   }
-  if (!exportMode) await supabase.from('sessions').upsert({ id: sessionId, status: 'active' });
+
+  if (observeProject) {
+    // Observer link: show the project's newest session, and move along
+    // when the researcher starts the next participant.
+    const latest = await latestSessionOf(supabase, observeProject);
+    if (!latest) {
+      app.innerHTML = '<div class="wrap"><div class="panel"><h1>' + escapeHtml(observeProject) + '</h1><p>No sessions in this project yet. This page updates by itself when one starts.</p></div></div>';
+      setTimeout(function () { location.reload(); }, 5000);
+      return;
+    }
+    sessionId = latest;
+    setInterval(async function () {
+      const now = await latestSessionOf(supabase, observeProject);
+      if (now && now !== sessionId) location.reload();
+    }, 5000);
+  }
+  if (!sessionId) { renderStart(supabase); return; }
+  if (!noWrites) await supabase.from('sessions').upsert({ id: sessionId, status: 'active' });
 
   // The sessions row is the one source of truth for which prototype is
   // being tested - it's what makes the tester link reusable even after you
@@ -163,7 +179,7 @@ async function init() {
   // mirror's aspect ratio matches theirs instead of an arbitrary guess -
   // unless the width/height have been set manually via Apply.
   try {
-    let res = await supabase.from('sessions').select('w,h,src,show_tap,tester_id,label,project,participant').eq('id', sessionId).single();
+    let res = await supabase.from('sessions').select('w,h,src,show_tap,restart_at,tester_id,label,project,participant').eq('id', sessionId).single();
     if (res.error && /project|participant/.test(res.error.message || '')) {
       // Database doesn't have the project/participant columns yet.
       nameColumns = false;
@@ -179,17 +195,11 @@ async function init() {
       testerId = data.tester_id || null; sessionLabel = data.label || '';
       sessionProject = data.project || ''; sessionParticipant = data.participant || '';
     }
-    // "Start new session" carries the project over to the new session.
-    const carriedProject = new URLSearchParams(location.search).get('project');
-    if (nameColumns && sessionColumns && carriedProject && !sessionProject) {
-      sessionProject = carriedProject;
-      if (!sessionLabel) sessionLabel = autoName(sessionProject, sessionParticipant);
-      await supabase.from('sessions').update({ project: sessionProject, label: sessionLabel || null }).eq('id', sessionId);
-    }
-    if (data && data.w && data.h && !manualSize) { W = data.w; H = data.h; }
+    if (data) lastRestartSeen = data.restart_at == null ? null : data.restart_at;
+    if (data && data.w && data.h) { W = data.w; H = data.h; }
     if (data && data.src) {
       protoSrc = data.src;
-    } else if (protoSrc) {
+    } else if (protoSrc && !noWrites) {
       await supabase.from('sessions').update({ src: protoSrc }).eq('id', sessionId);
     }
     if (data) showTapOnTester = !!data.show_tap;
@@ -203,24 +213,25 @@ async function init() {
       const s = payload.new && payload.new.src;
       const st = payload.new && !!payload.new.show_tap;
       let changed = false;
-      if (w && h && !manualSize && (w !== W || h !== H)) { W = w; H = h; changed = true; }
-      if (s && s !== protoSrc) { protoSrc = s; changed = true; }
+      if (w && h && (w !== W || h !== H)) { W = w; H = h; changed = true; }
+      if (s && s !== protoSrc) {
+        if (s !== lastSrcWrite) toast('Prototype changed to ' + prototypeName(s) + ' on another dashboard.');
+        protoSrc = s; changed = true;
+      }
+      const r = payload.new ? payload.new.restart_at : undefined;
+      if (r !== undefined && r !== null && r !== lastRestartSeen) {
+        if (r !== lastRestartWrite) toast('The prototype was restarted from another dashboard.');
+        lastRestartSeen = r;
+      }
       if (st !== showTapOnTester) { showTapOnTester = st; changed = true; }
       // Participant joining/leaving and the session name only touch their
       // own bits of the page - no full re-render.
       if (payload.new && 'tester_id' in payload.new) { testerId = payload.new.tester_id || null; updateTesterStatus(); }
-      if (payload.new && 'label' in payload.new && (payload.new.label || '') !== sessionLabel) {
-        sessionLabel = payload.new.label || '';
-        const li = document.getElementById('sessionLabel');
-        if (li && document.activeElement !== li) li.value = sessionLabel;
-      }
-      [['project', 'sessionProject'], ['participant', 'sessionParticipant']].forEach(function (pair) {
-        if (!payload.new || !(pair[0] in payload.new)) return;
-        const v = payload.new[pair[0]] || '';
-        if (pair[0] === 'project') sessionProject = v; else sessionParticipant = v;
-        const el = document.getElementById(pair[1]);
-        if (el && document.activeElement !== el) el.value = v;
-      });
+      let namesChanged = false;
+      if (payload.new && 'label' in payload.new && (payload.new.label || '') !== sessionLabel) { sessionLabel = payload.new.label || ''; namesChanged = true; }
+      if (payload.new && 'participant' in payload.new && (payload.new.participant || '') !== sessionParticipant) { sessionParticipant = payload.new.participant || ''; namesChanged = true; }
+      if (payload.new && 'project' in payload.new && (payload.new.project || '') !== sessionProject) { sessionProject = payload.new.project || ''; namesChanged = true; }
+      if (namesChanged && !changed) { updateTitle(); renderSidebar(supabase); }
       if (changed) render(supabase);
     })
     .subscribe();
@@ -253,12 +264,16 @@ function requestTesterState() {
 
 let currentChannel = null;
 let trackerProbe = null;
+let trackerOk = null;   // null = not checked (or not hosted elsewhere)
+let heatLatestFirst = (function () { try { return localStorage.getItem('uxlt-heat-sort') === 'latest'; } catch (e) { return false; } })();
 // Set when the organizer picks a different prototype: once the dashboard
 // has replayed the session so far (which leaves the mirror on the last
 // screen the tester was on, possibly in the OLD prototype), jump the mirror
 // to the new prototype's entry page - the tester's page just did the same.
 let mirrorToNewPrototype = false;
-let manualSize = false;
+let lastSrcWrite = null;      // prototype this dashboard last chose
+let lastRestartWrite = null;  // restart this dashboard last sent
+let lastRestartSeen = null;
 let showTapOnTester = false;
 let testerId = null;
 let sessionLabel = '';
@@ -275,35 +290,34 @@ function autoName(project, participant) {
   return [project, participant].filter(Boolean).join(' – ');
 }
 
-// Sessions opened in this browser, for the "only mine" history filter.
-const MY_SESSIONS_KEY = 'uxlt-my-sessions';
-function mySessions() {
-  try { return JSON.parse(localStorage.getItem(MY_SESSIONS_KEY) || '[]'); } catch (e) { return []; }
-}
-(function rememberThisSession() {
-  if (exportMode) return;
-  const list = mySessions().filter(function (id) { return id !== sessionId; });
-  list.unshift(sessionId);
-  try { localStorage.setItem(MY_SESSIONS_KEY, JSON.stringify(list.slice(0, 500))); } catch (e) {}
-})();
-
 function updateTesterStatus() {
   const el = document.getElementById('testerStatus');
   const btn = document.getElementById('releaseBtn');
   if (!el) return;
   if (!sessionColumns) {
-    el.textContent = 'One-participant lock is off: the database needs the tester_id column (see README).';
-    el.className = 'tester-status';
-    btn.style.display = 'none';
+    el.textContent = 'Participant lock off';
+    el.title = 'The database needs the tester_id column (see README).';
+    el.className = 'status-pill';
   } else if (testerId) {
-    el.textContent = '● A participant has joined. This session is locked to their device; anyone else opening the tester link is turned away.';
-    el.className = 'tester-status joined';
-    btn.style.display = 'inline-block';
+    el.textContent = '● Participant joined';
+    el.title = 'This session is locked to the participant\'s device; anyone else opening the link is turned away.';
+    el.className = 'status-pill joined';
   } else {
-    el.textContent = 'No participant yet. The first person to open the tester link gets this session.';
-    el.className = 'tester-status';
-    btn.style.display = 'none';
+    el.textContent = '○ Waiting for participant';
+    el.title = 'The first person to open the participant link gets this session.';
+    el.className = 'status-pill';
   }
+  if (btn) btn.hidden = !(testerId && sessionColumns && !viewOnly);
+}
+
+function displayName(r) {
+  return (r.participant || '').trim() || (r.label || '').trim() || ('Session ' + r.id);
+}
+function updateTitle() {
+  const t = document.getElementById('participantName');
+  if (t) t.textContent = displayName({ id: sessionId, participant: sessionParticipant, label: sessionLabel });
+  const sub = document.getElementById('titleSub');
+  if (sub) sub.textContent = (sessionProject ? sessionProject + ' · ' : '') + sessionId;
 }
 
 // Human-readable prototype name for the history list.
@@ -341,12 +355,12 @@ function csvText(rows) {
 // plus all-events.csv with everything together. Each session is drawn by
 // loading its own dashboard in a hidden frame (export=1) and taking the
 // screenshots there.
-async function downloadProjectZip(supabase) {
+async function downloadProjectZip(supabase, projectName) {
   const btn = document.getElementById('projectZipBtn');
   const msg = document.getElementById('projectZipMsg');
   const say = function (t) { if (msg) msg.textContent = t; };
-  const project = sessionProject.trim();
-  if (!project) { say('Fill in Project first.'); return; }
+  const project = String(projectName || sessionProject).trim();
+  if (!project || project === '__none__') { say('This session is not in a project.'); return; }
   btn.disabled = true;
   say('Finding sessions…');
   try {
@@ -426,100 +440,405 @@ function renderSessionInFrame(id) {
   });
 }
 
-function sessionWatchLink(id) {
-  const u = new URL(location.href);
-  u.search = '';
-  u.searchParams.set('session', id);
-  return u.toString();
+// ---------- small UI helpers ----------
+function toast(text) {
+  const t = document.createElement('div');
+  t.className = 'toast';
+  t.setAttribute('role', 'status');
+  t.textContent = text;
+  document.body.appendChild(t);
+  setTimeout(function () { t.classList.add('out'); }, 4000);
+  setTimeout(function () { t.remove(); }, 4600);
+}
+function openDialog(html) {
+  const back = document.createElement('div');
+  back.className = 'dialog-back';
+  back.innerHTML = '<div class="dialog" role="dialog" aria-modal="true">' + html + '</div>';
+  document.body.appendChild(back);
+  const close = function () { back.remove(); };
+  back.addEventListener('mousedown', function (e) { if (e.target === back) close(); });
+  back.addEventListener('keydown', function (e) { if (e.key === 'Escape') close(); });
+  back.querySelectorAll('[data-close]').forEach(function (b) { b.addEventListener('click', close); });
+  setTimeout(function () { const f = back.querySelector('input,select'); if (f) { f.focus(); if (f.select) f.select(); } }, 0);
+  return { el: back.querySelector('.dialog'), close: close };
+}
+function likeExact(text) { return String(text).replace(/([\\%_])/g, '\\$1'); }
+
+async function latestSessionOf(supabase, project) {
+  const { data } = await supabase.from('sessions').select('id').ilike('project', likeExact(project))
+    .order('created_at', { ascending: false }).limit(1);
+  return data && data.length ? data[0].id : null;
+}
+async function listProjects(supabase) {
+  const { data } = await supabase.from('sessions').select('project,created_at').not('project', 'is', null)
+    .order('created_at', { ascending: false }).limit(2000);
+  const seen = new Map();
+  (data || []).forEach(function (r) {
+    const name = (r.project || '').trim();
+    if (name && !seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), name);
+  });
+  return Array.from(seen.values());
+}
+async function newSessionCode(supabase) {
+  let code = genCode();
+  for (let i = 0; i < 5; i++) {
+    const { data } = await supabase.from('sessions').select('id').eq('id', code);
+    if (!data || !data.length) break;
+    code = genCode();
+  }
+  return code;
+}
+// Creates a session already filled in, then opens its dashboard.
+async function startSession(supabase, project, participant, src) {
+  const code = await newSessionCode(supabase);
+  const res = await supabase.from('sessions').insert({
+    id: code, status: 'active', project: project, participant: participant,
+    label: autoName(project, participant), src: src || null
+  });
+  if (res.error) throw res.error;
+  location.href = pageUrl('watch.html', { session: code });
 }
 
-async function loadHistory(supabase) {
-  const box = document.getElementById('historyList');
-  if (!box) return;
-  const cols = 'id,created_at,src' + (sessionColumns ? ',label' : '') + (nameColumns && sessionColumns ? ',project,participant' : '') +
-    ',all:events(count),taps:events(count)';
-  const { data, error } = await supabase.from('sessions').select(cols).eq('taps.type', 'tap')
-    .order('created_at', { ascending: false }).limit(300);
-  if (error) { box.textContent = 'Could not load past sessions.'; return; }
-  const mineOnly = document.getElementById('mineOnly').checked;
-  const mine = new Set(mySessions());
-  const count = function (r, k) { return (r[k] && r[k][0] && r[k][0].count) || 0; };
-  // Opening the dashboard creates a session straight away, so hide the ones
-  // where nothing was ever recorded.
-  const rows = (data || []).filter(function (r) {
-    if (r.id !== sessionId && count(r, 'all') === 0) return false;
-    return !mineOnly || mine.has(r.id);
+// Checks a prototype path or URL. Returns an error message, or '' if fine.
+async function prototypeProblem(p) {
+  if (!p) return 'Choose a prototype, or type its path (e.g. prototypes/demo/index.html) or full https:// URL.';
+  if (/^[a-z]+:/i.test(p) && !/^https?:\/\//i.test(p)) return 'Only http:// and https:// URLs work.';
+  if (!isExternal(p)) {
+    // Same-origin file: check it exists. Paths are case-sensitive on GitHub Pages.
+    let ok = false;
+    try { ok = (await fetch(resolveHref(p), { method: 'HEAD', cache: 'no-store' })).ok; } catch (e) {}
+    if (!ok) return 'No file at "' + p + '". Check the spelling - upper and lower case matter.';
+  }
+  return '';
+}
+function prototypeOptions(list, current) {
+  const known = list.some(function (x) { return x.path === current; });
+  return list.map(function (x) {
+    return '<option value="' + escapeHtml(x.path) + '"' + (x.path === current ? ' selected' : '') + '>' + escapeHtml(x.name) + '</option>';
+  }).join('') +
+    (current && !known ? '<option value="' + escapeHtml(current) + '" selected>' + escapeHtml(prototypeName(current)) + '</option>' : '') +
+    '<option value="__custom__">Other path or URL&hellip;</option>';
+}
+
+// New project form, used on the start page and in the sidebar dialog.
+async function newProjectForm(container, supabase, onCancel) {
+  const protos = await listPrototypes();
+  container.innerHTML =
+    '<h2>New project</h2>' +
+    '<label class="field">Project name<input id="npName" maxlength="80" placeholder="Dietary filters"></label>' +
+    '<label class="field">First participant<input id="npPart" maxlength="80" value="Participant 1"></label>' +
+    '<label class="field">Prototype<select id="npProto">' + (protos.length ? '' : '<option value="" selected disabled>Choose…</option>') + prototypeOptions(protos, protos.length ? protos[0].path : '') + '</select></label>' +
+    '<label class="field" id="npCustomWrap" hidden>Path or URL<input id="npCustom" placeholder="prototypes/demo/index.html or https://…"></label>' +
+    '<div class="form-error" id="npError" role="alert"></div>' +
+    '<div class="dialog-actions">' + (onCancel ? '<button class="ghost" id="npCancel">Cancel</button>' : '') + '<button id="npCreate">Create and start</button></div>';
+  const sel = container.querySelector('#npProto');
+  const customWrap = container.querySelector('#npCustomWrap');
+  const err = container.querySelector('#npError');
+  const sync = function () { customWrap.hidden = !(sel.value === '__custom__' || !protos.length); };
+  if (!protos.length) sel.value = '__custom__';
+  sync();
+  sel.addEventListener('change', sync);
+  if (onCancel) container.querySelector('#npCancel').addEventListener('click', onCancel);
+  container.querySelectorAll('input').forEach(function (i) { i.addEventListener('input', function () { err.textContent = ''; }); });
+  container.querySelector('#npCreate').addEventListener('click', async function () {
+    const btn = this;
+    const name = container.querySelector('#npName').value.trim();
+    const part = container.querySelector('#npPart').value.trim();
+    const src = sel.value === '__custom__' ? container.querySelector('#npCustom').value.trim() : sel.value;
+    if (!name) { err.textContent = 'Enter a project name.'; return; }
+    if (!part) { err.textContent = 'Enter the first participant\'s name, e.g. Participant 1.'; return; }
+    btn.disabled = true;
+    const existing = await listProjects(supabase);
+    if (existing.some(function (x) { return x.toLowerCase() === name.toLowerCase(); })) {
+      err.textContent = 'There is already a project called "' + name + '". Open it from the project list instead.';
+      btn.disabled = false; return;
+    }
+    const problem = await prototypeProblem(src);
+    if (problem) { err.textContent = problem; btn.disabled = false; return; }
+    try { await startSession(supabase, name, part, src); }
+    catch (e) { console.warn(e); err.textContent = 'Could not create the project. Try again.'; btn.disabled = false; }
   });
-  if (!rows.length) { box.textContent = mineOnly ? 'No sessions with data opened in this browser yet.' : 'No sessions with data yet.'; return; }
+}
+
+// Landing page (watch.html with no session): open a project or start one.
+async function renderStart(supabase) {
+  document.body.classList.remove('shell');
+  app.innerHTML = '<div class="wrap start"><h1>Tap heatmap</h1><p class="sub">Open a project to continue it, or start a new one.</p>' +
+    '<div class="start-grid"><div class="panel"><h2>Projects</h2><div id="startProjects">Loading&hellip;</div></div>' +
+    '<div class="panel" id="startNew"></div></div></div>';
+  newProjectForm(document.getElementById('startNew'), supabase, null);
+  const projects = await listProjects(supabase);
+  const box = document.getElementById('startProjects');
+  if (!projects.length) { box.innerHTML = '<p class="muted">No projects yet.</p>'; return; }
+  box.innerHTML = '<ul class="plist">' + projects.map(function (name, i) {
+    return '<li><button class="prow" data-i="' + i + '"><span class="pname">' + escapeHtml(name) + '</span></button></li>';
+  }).join('') + '</ul>';
+  box.querySelectorAll('[data-i]').forEach(function (b) {
+    b.addEventListener('click', async function () {
+      const id = await latestSessionOf(supabase, projects[Number(b.dataset.i)]);
+      if (id) location.href = pageUrl('watch.html', { session: id });
+    });
+  });
+}
+
+// ---------- sidebar: project picker and its participants ----------
+let sidebarMode = null;   // project name shown in the sidebar, or '__none__'
+let historyRows = {};
+
+async function renderSidebar(supabase) {
+  const side = document.getElementById('sidebar');
+  if (!side || exportMode) return;
+  if (sidebarMode === null) sidebarMode = sessionProject || '__none__';
+  const legacy = sidebarMode === '__none__';
+  const projects = (viewOnly || !nameColumns) ? [] : await listProjects(supabase);
+
+  let q = supabase.from('sessions').select('id,created_at,label,participant,project,src,tester_id,all:events(count),taps:events(count)').eq('taps.type', 'tap');
+  q = legacy ? q.is('project', null).order('created_at', { ascending: false }).limit(300)
+             : q.ilike('project', likeExact(sidebarMode)).order('created_at', { ascending: true });
+  const { data, error } = await q;
+  const count = function (r, k) { return (r[k] && r[k][0] && r[k][0].count) || 0; };
+  const rows = (data || []).filter(function (r) { return !legacy || r.id === sessionId || count(r, 'all') > 0; });
   historyRows = {};
   rows.forEach(function (r) { historyRows[r.id] = r; });
 
-  // One table per prototype (the one with the newest session first), and
-  // inside it the sessions listed by participant, newest first for each.
-  // Grouped case-insensitively: prototypes/demo and prototypes/Demo are the
-  // same folder on a Mac.
-  const groups = new Map();
-  rows.forEach(function (r) {
-    const name = r.src ? prototypeName(r.src) : 'No prototype recorded';
-    const key = name.toLowerCase();
-    if (!groups.has(key)) groups.set(key, { name: name, list: [] });
-    groups.get(key).list.push(r);
-  });
-  const byParticipant = function (a, b) {
-    const pa = (a.participant || '').toLowerCase(), pb = (b.participant || '').toLowerCase();
-    if (pa !== pb) {
-      if (!pa) return 1;
-      if (!pb) return -1;
-      return pa.localeCompare(pb, undefined, { numeric: true });
-    }
-    return a.created_at < b.created_at ? 1 : -1;
-  };
-  const canRename = sessionColumns;
-  box.innerHTML = Array.from(groups.values()).map(function (group) {
-    const list = group.list.slice().sort(byParticipant);
-    return '<div class="history-group"><h3>' + escapeHtml(group.name) +
-      ' <span class="muted">' + list.length + (list.length === 1 ? ' session' : ' sessions') + '</span></h3>' +
-      '<div class="history-wrap"><table class="history"><thead><tr>' +
-      (nameColumns ? '<th>Participant</th>' : '') + '<th>Name</th><th>Started</th><th>Taps</th><th>Code</th><th></th></tr></thead><tbody>' +
-      list.map(function (r) {
-        const here = r.id === sessionId;
-        const when = new Date(r.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-        return '<tr' + (here ? ' class="current"' : '') + '>' +
-          (nameColumns ? '<td>' + (r.participant ? escapeHtml(r.participant) : '<span class="muted">—</span>') + '</td>' : '') +
-          '<td>' + (r.label ? escapeHtml(r.label) : '<span class="muted">Unnamed</span>') + '</td>' +
-          '<td>' + escapeHtml(when) + '</td>' +
-          '<td>' + count(r, 'taps') + '</td>' +
-          '<td><code>' + escapeHtml(r.id) + '</code></td>' +
-          '<td class="history-actions">' +
-            (canRename ? '<button class="link-btn" data-rename="' + escapeHtml(r.id) + '">Rename</button>' : '') +
-            (here ? '<span class="muted">This session</span>'
-              : '<a href="' + escapeHtml(sessionWatchLink(r.id)) + '" target="_blank" rel="noopener">Open ↗</a>') +
-          '</td>' +
-          '</tr>';
-      }).join('') + '</tbody></table></div></div>';
-  }).join('') +
-    '<p class="footer-note" style="text-align:left;margin-top:8px;">Open shows the session\'s dashboard in a new tab, with its heatmaps, stats and CSV export. Sessions where nothing was recorded are hidden.</p>';
+  const picker = viewOnly
+    ? '<div class="side-project">' + escapeHtml(sessionProject || 'Single session') + '</div>'
+    : '<select id="projectPicker" aria-label="Project">' +
+        projects.map(function (name) {
+          return '<option value="' + escapeHtml(name) + '"' + (!legacy && name.toLowerCase() === sidebarMode.toLowerCase() ? ' selected' : '') + '>' + escapeHtml(name) + '</option>';
+        }).join('') +
+        '<option value="__none__"' + (legacy ? ' selected' : '') + '>Sessions before projects</option>' +
+        '<option value="__new__">+ New project&hellip;</option>' +
+      '</select>';
 
-  box.querySelectorAll('[data-rename]').forEach(function (btn) {
-    btn.addEventListener('click', function () { renameSession(supabase, btn.dataset.rename); });
+  const list = error ? '<p class="muted">Could not load sessions.</p>' : !rows.length ? '<p class="muted">No sessions yet.</p>' :
+    '<ul class="plist">' + rows.map(function (r) {
+      const here = r.id === sessionId;
+      const when = new Date(r.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+      const meta = here ? (testerId ? 'live' : 'this session') : (count(r, 'taps') + ' taps · ' + when);
+      return '<li><button class="prow' + (here ? ' current' : '') + '" data-id="' + escapeHtml(r.id) + '">' +
+        '<span class="pname">' + escapeHtml(displayName(r)) + '</span><span class="pmeta">' + escapeHtml(meta) + '</span></button></li>';
+    }).join('') + '</ul>';
+
+  side.innerHTML =
+    '<div class="side-label">Project</div>' + picker +
+    '<div class="side-head"><span>' + (legacy ? 'Sessions' : 'Participants') + '</span>' +
+      (!legacy ? '<button class="icon-btn" id="projectZipBtn" title="Download project (zip): heatmap PNGs and raw data, one folder per participant" aria-label="Download project as zip">&#x2913;</button>' : '') +
+    '</div>' +
+    '<div id="projectZipMsg" class="zip-msg"></div>' +
+    list +
+    (viewOnly ? '' :
+      (legacy
+        ? '<p class="muted small">Pick or create a project to start a participant.</p>' +
+          (!sessionProject ? '<button class="ghost wide" id="moveCurrentBtn">Move this session to a project</button>' : '')
+        : '<button class="wide" id="nextParticipantBtn">+ Next participant</button>') +
+      '<button class="link-btn" id="releaseBtn" hidden title="The current participant\'s screen stops; the next person to open the link takes the session.">Let someone else join</button>');
+
+  updateTesterStatus();
+  side.querySelectorAll('.prow').forEach(function (b) {
+    b.addEventListener('click', function () {
+      if (b.dataset.id === sessionId) { closeReview(); return; }
+      openReview(supabase, b.dataset.id);
+    });
+  });
+  const zipBtn = document.getElementById('projectZipBtn');
+  if (zipBtn) zipBtn.addEventListener('click', function () { downloadProjectZip(supabase, sidebarMode); });
+  const pickerEl = document.getElementById('projectPicker');
+  if (pickerEl) pickerEl.addEventListener('change', async function () {
+    const v = pickerEl.value;
+    if (v === '__new__') {
+      pickerEl.value = legacy ? '__none__' : sidebarMode;
+      const d = openDialog('<div id="npBox"></div>');
+      newProjectForm(d.el.querySelector('#npBox'), supabase, d.close);
+      return;
+    }
+    if (v === '__none__' || (sessionProject && v.toLowerCase() === sessionProject.toLowerCase())) {
+      sidebarMode = v; renderSidebar(supabase); return;
+    }
+    // Another project: open its newest session. With a participant live
+    // here, open it in a new tab so this session keeps running.
+    const id = await latestSessionOf(supabase, v);
+    if (!id) return;
+    if (testerId) { window.open(pageUrl('watch.html', { session: id }), '_blank', 'noopener'); pickerEl.value = legacy ? '__none__' : sidebarMode; }
+    else location.href = pageUrl('watch.html', { session: id });
+  });
+  const nextBtn = document.getElementById('nextParticipantBtn');
+  if (nextBtn) nextBtn.addEventListener('click', function () { nextParticipantDialog(supabase, rows); });
+  const moveBtn = document.getElementById('moveCurrentBtn');
+  if (moveBtn) moveBtn.addEventListener('click', function () { moveToProjectDialog(supabase, { id: sessionId, participant: sessionParticipant, label: sessionLabel }); });
+  const releaseBtn = document.getElementById('releaseBtn');
+  if (releaseBtn) {
+    releaseBtn.hidden = !(testerId && sessionColumns);
+    releaseBtn.addEventListener('click', function () {
+      if (!confirm('Let someone else join this session?\n\nThe current participant\'s screen will stop and they\'ll see a "handed to another participant" message. Their taps so far stay in this session.')) return;
+      supabase.from('sessions').update({ tester_id: null }).eq('id', sessionId).then(function (res) {
+        if (res.error) { console.warn(res.error); return; }
+        testerId = null;
+        updateTesterStatus();
+        renderSidebar(supabase);
+      });
+    });
+  }
+}
+
+function suggestParticipant(rows) {
+  let max = 0;
+  rows.forEach(function (r) { const m = /(\d+)\s*$/.exec(r.participant || ''); if (m) max = Math.max(max, Number(m[1])); });
+  return 'Participant ' + (max ? max + 1 : rows.length + 1);
+}
+function nextParticipantDialog(supabase, rows) {
+  const d = openDialog(
+    '<h2>Next participant</h2>' +
+    '<p class="muted small">Starts a new session in ' + escapeHtml(sessionProject) + ' with the same prototype. It gets its own participant link.</p>' +
+    '<label class="field">Participant<input id="nxName" maxlength="80" value="' + escapeHtml(suggestParticipant(rows)) + '"></label>' +
+    (testerId ? '<p class="note">The current participant is still connected. Their session is saved and stays in the list.</p>' : '') +
+    '<div class="form-error" id="nxError" role="alert"></div>' +
+    '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button id="nxStart">Start</button></div>');
+  const input = d.el.querySelector('#nxName');
+  const err = d.el.querySelector('#nxError');
+  input.addEventListener('input', function () { err.textContent = ''; });
+  input.addEventListener('keydown', function (e) { if (e.key === 'Enter') d.el.querySelector('#nxStart').click(); });
+  d.el.querySelector('#nxStart').addEventListener('click', async function () {
+    const name = input.value.trim();
+    if (!name) { err.textContent = 'Enter the participant\'s name, e.g. Participant 4.'; return; }
+    this.disabled = true;
+    try { await startSession(supabase, sessionProject, name, protoSrc); }
+    catch (e) { console.warn(e); err.textContent = 'Could not start the session. Try again.'; this.disabled = false; }
   });
 }
-let historyRows = {};
+function renameDialog(supabase, r, after) {
+  const d = openDialog(
+    '<h2>Rename</h2>' +
+    '<label class="field">Participant<input id="rnName" maxlength="80" value="' + escapeHtml(r.participant || '') + '"></label>' +
+    '<div class="form-error" id="rnError" role="alert"></div>' +
+    '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button id="rnSave">Save</button></div>');
+  const input = d.el.querySelector('#rnName');
+  input.addEventListener('keydown', function (e) { if (e.key === 'Enter') d.el.querySelector('#rnSave').click(); });
+  d.el.querySelector('#rnSave').addEventListener('click', async function () {
+    const name = input.value.trim();
+    if (!name) { d.el.querySelector('#rnError').textContent = 'Enter a name.'; return; }
+    const project = r.id === sessionId ? sessionProject : (r.project || '');
+    const res = await supabase.from('sessions').update({ participant: name, label: autoName(project, name) }).eq('id', r.id);
+    if (res.error) { d.el.querySelector('#rnError').textContent = 'Could not save. Try again.'; return; }
+    if (r.id === sessionId) { sessionParticipant = name; sessionLabel = autoName(project, name); updateTitle(); }
+    d.close();
+    renderSidebar(supabase);
+    if (after) after(name);
+  });
+}
+async function moveToProjectDialog(supabase, r) {
+  const projects = await listProjects(supabase);
+  const d = openDialog(
+    '<h2>Move to a project</h2>' +
+    '<label class="field">Project<input id="mvProject" list="mvProjects" maxlength="80" placeholder="Pick or type a new name"></label>' +
+    '<datalist id="mvProjects">' + projects.map(function (p) { return '<option value="' + escapeHtml(p) + '">'; }).join('') + '</datalist>' +
+    '<label class="field">Participant<input id="mvPart" maxlength="80" value="' + escapeHtml(r.participant || r.label || '') + '"></label>' +
+    '<div class="form-error" id="mvError" role="alert"></div>' +
+    '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button id="mvSave">Move</button></div>');
+  d.el.querySelector('#mvSave').addEventListener('click', async function () {
+    let project = d.el.querySelector('#mvProject').value.trim();
+    const part = d.el.querySelector('#mvPart').value.trim();
+    const err = d.el.querySelector('#mvError');
+    if (!project) { err.textContent = 'Enter a project.'; return; }
+    if (!part) { err.textContent = 'Enter the participant\'s name.'; return; }
+    const match = projects.find(function (p) { return p.toLowerCase() === project.toLowerCase(); });
+    if (match) project = match;
+    const res = await supabase.from('sessions').update({ project: project, participant: part, label: autoName(project, part) }).eq('id', r.id);
+    if (res.error) { err.textContent = 'Could not move the session. Try again.'; return; }
+    d.close();
+    if (r.id === sessionId) { location.reload(); return; }
+    closeReview();
+    renderSidebar(supabase);
+    toast('Moved to ' + project + '.');
+  });
+}
 
-async function renameSession(supabase, id) {
-  const r = historyRows[id] || {};
-  const current = id === sessionId ? sessionLabel : (r.label || '');
-  const v = prompt('New name for session ' + id + ':', current || autoName(r.project, r.participant));
-  if (v === null) return;
-  const name = v.trim();
-  const res = await supabase.from('sessions').update({ label: name || null }).eq('id', id);
-  if (res.error) { alert('Could not rename the session.'); console.warn(res.error); return; }
-  if (id === sessionId) {
-    sessionLabel = name;
-    const li = document.getElementById('sessionLabel');
-    if (li) li.value = name;
-  }
-  loadHistory(supabase);
+// ---------- review popup: a past session over the heatmap column ----------
+let reviewToken = 0;
+function closeReview() {
+  reviewToken++;
+  const panel = document.getElementById('reviewPanel');
+  if (!panel) return;
+  (panel._urls || []).forEach(function (u) { URL.revokeObjectURL(u); });
+  panel._urls = [];
+  panel.hidden = true;
+  panel.innerHTML = '';
+}
+function fmtDuration(sec) {
+  if (!sec) return '0s';
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m ? m + 'm ' + s + 's' : s + 's';
+}
+function statsHtml(events) {
+  const taps = events.filter(function (e) { return e.type === 'tap'; });
+  const hits = taps.filter(function (e) { return e.hit; });
+  const ts = events.map(function (e) { return e.t; }).filter(Boolean);
+  const dur = ts.length ? Math.round((Math.max.apply(null, ts) - Math.min.apply(null, ts)) / 1000) : 0;
+  const miss = taps.length ? Math.round(100 * (taps.length - hits.length) / taps.length) : 0;
+  return '<div class="stat"><b>' + taps.length + '</b>Taps</div><div class="stat"><b>' + miss + '%</b>Miss rate</div><div class="stat"><b>' + fmtDuration(dur) + '</b>Length</div>';
+}
+function openReview(supabase, id) {
+  const r = historyRows[id];
+  if (!r) return;
+  closeReview();
+  const token = reviewToken;
+  const panel = document.getElementById('reviewPanel');
+  panel.hidden = false;
+  const when = new Date(r.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  panel.innerHTML =
+    '<div class="review-head">' +
+      '<div><div class="review-title">' + escapeHtml(displayName(r)) + '</div>' +
+      '<div class="muted small">' + escapeHtml(when) + ' · ' + escapeHtml(prototypeName(r.src)) + ' · ' + escapeHtml(r.id) + '</div></div>' +
+      '<span class="spacer"></span>' +
+      (viewOnly ? '' : '<button class="ghost" id="rvRename">Rename</button>' + (!r.project ? '<button class="ghost" id="rvMove">Move to project</button>' : '')) +
+      '<a class="btn ghost" href="' + escapeHtml(sessionWatchLink(r.id)) + '" target="_blank" rel="noopener">Open in new tab &#x2197;</a>' +
+      '<button class="icon-btn" id="rvClose" aria-label="Close">&times;</button>' +
+    '</div>' +
+    '<div class="stats-row" id="rvStats"></div>' +
+    '<div class="heat-head"><h2>Heatmaps</h2><span class="spacer"></span><button class="ghost" id="rvCsv" disabled>CSV</button><button class="ghost" id="rvZip" disabled>Download zip</button></div>' +
+    '<div class="report-grid" id="rvGrid"><p class="muted">Drawing heatmaps&hellip;</p></div>';
+  panel._urls = [];
+  panel.querySelector('#rvClose').addEventListener('click', closeReview);
+  const rn = panel.querySelector('#rvRename');
+  if (rn) rn.addEventListener('click', function () {
+    renameDialog(supabase, r, function (name) { r.participant = name; panel.querySelector('.review-title').textContent = name; });
+  });
+  const mv = panel.querySelector('#rvMove');
+  if (mv) mv.addEventListener('click', function () { moveToProjectDialog(supabase, r); });
+
+  renderSessionInFrame(id).then(function (res) {
+    if (token !== reviewToken) return;
+    panel.querySelector('#rvStats').innerHTML = statsHtml(res.events);
+    const grid = panel.querySelector('#rvGrid');
+    grid.innerHTML = res.files.length ? '' : '<p class="muted">No screens recorded.</p>';
+    res.files.forEach(function (f) {
+      const url = URL.createObjectURL(f.blob);
+      panel._urls.push(url);
+      const cell = document.createElement('div');
+      cell.className = 'report-cell';
+      cell.innerHTML = '<img class="review-img" alt="" src="' + url + '"><div class="label"></div>';
+      cell.querySelector('.label').textContent = f.name.replace(/\.png$/, '').replace(/^\d+-/, '');
+      grid.appendChild(cell);
+    });
+    const meta = { id: r.id, project: r.project, participant: r.participant, label: r.label };
+    const name = safeFileName(r.label || displayName(r));
+    const csvBtn = panel.querySelector('#rvCsv'), zipBtn = panel.querySelector('#rvZip');
+    csvBtn.disabled = false; zipBtn.disabled = false;
+    csvBtn.addEventListener('click', function () {
+      downloadBlob(new Blob([csvText(csvRows(meta, res.events, true))], { type: 'text/csv' }), name + '.csv');
+    });
+    zipBtn.addEventListener('click', async function () {
+      const zip = new JSZip();
+      const folder = zip.folder(name);
+      res.files.forEach(function (f) { folder.file(f.name, f.blob); });
+      folder.file('events.csv', csvText(csvRows(meta, res.events, true)));
+      downloadBlob(await zip.generateAsync({ type: 'blob' }), name + '.zip');
+    });
+  }, function (e) {
+    if (token !== reviewToken) return;
+    console.warn(e);
+    panel.querySelector('#rvGrid').innerHTML = '<p class="muted">Could not draw this session. Use "Open in new tab" instead.</p>';
+  });
 }
 
 // Changes which prototype this session points to: persists it to the
@@ -527,126 +846,122 @@ async function renameSession(supabase, id) {
 // reload, both pick it up) and rebuilds the dashboard against it.
 async function switchPrototype(supabase, newSrc) {
   protoSrc = newSrc;
+  lastSrcWrite = newSrc;
   mirrorToNewPrototype = true;
-  syncUrl();
   try { await supabase.from('sessions').update({ src: newSrc }).eq('id', sessionId); } catch (e) {}
   render(supabase);
 }
 
 async function render(supabase) {
   const protoList = await listPrototypes();
-  const knownMatch = protoList.some(function (p) { return p.path === protoSrc; });
-  const showCustom = !protoSrc || !knownMatch || protoList.length === 0;
-
-  const optionsHtml = protoList.map(function (p) {
-    const sel = p.path === protoSrc ? ' selected' : '';
-    return '<option value="' + escapeHtml(p.path) + '"' + sel + '>' + escapeHtml(p.name) + '</option>';
-  }).join('') + '<option value="__custom__"' + (showCustom ? ' selected' : '') + '>Custom path&hellip;</option>';
+  closeReview();
+  document.body.classList.add('shell');
 
   app.innerHTML =
-    '<h1>Tap Heatmap &mdash; Live Session</h1>' +
-    '<div class="sub">Session code: <b>' + sessionId + '</b></div>' +
-    (sessionColumns
-      ? '<div class="session-name">' +
-          (nameColumns
-            ? '<div><label for="sessionProject">Project</label><input id="sessionProject" maxlength="80" placeholder="e.g. Dietary filters" value="' + escapeHtml(sessionProject) + '"></div>' +
-              '<div><label for="sessionParticipant">Participant</label><input id="sessionParticipant" maxlength="80" placeholder="e.g. Participant 3" value="' + escapeHtml(sessionParticipant) + '"></div>' +
-              '<div><button class="ghost" id="projectZipBtn" title="Every session of this project: heatmap PNGs and raw data, one folder per participant">Download project (zip)</button></div>'
-            : '') +
-          '<div class="grow"><label for="sessionLabel">Session name' + (nameColumns ? ' <span class="muted">(filled in from project and participant; edit to rename)</span>' : '') + '</label>' +
-            '<input id="sessionLabel" maxlength="120" placeholder="' + (nameColumns ? 'Project – Participant' : 'Name this session, e.g. Participant 3 – dietary filters') + '" value="' + escapeHtml(sessionLabel) + '"></div>' +
-          '<span id="labelSaved" class="copied"></span>' +
-          '<div id="projectZipMsg" class="zip-msg"></div>' +
-        '</div>'
-      : '') +
-
-    '<div class="panel">' +
-      '<h2>Prototype</h2>' +
-      '<div class="setup-form">' +
-        (protoList.length
-          ? '<div><label>Choose prototype</label><select id="srcSelect" style="width:220px">' + optionsHtml + '</select></div>'
-          : '') +
-        '<div id="customWrap" style="display:' + (showCustom ? 'block' : 'none') + ';">' +
-          '<label>Entry file: a path in this repo, or the full URL of a prototype hosted elsewhere</label>' +
-          '<input id="srcInput" style="width:360px" placeholder="e.g. prototypes/demo/index.html or https://…" value="' + escapeHtml(protoSrc) + '">' +
-          ' <button id="useCustomBtn" class="ghost">Use this prototype</button>' +
-          '<div id="srcError" class="src-error" role="alert"></div>' +
+    '<div class="topbar">' +
+      '<button class="icon-btn side-toggle" id="sideToggle" aria-label="Show projects and participants">&#9776;</button>' +
+      '<div class="title">' +
+        '<button class="title-name" id="participantName"' + (viewOnly ? ' disabled' : ' title="Rename"') + '></button>' +
+        '<span class="muted small" id="titleSub"></span>' +
+      '</div>' +
+      '<span class="status-pill" id="testerStatus"></span>' +
+      (viewOnly ? '<span class="badge">Observer view</span>' : '') +
+      '<span class="spacer"></span>' +
+      (viewOnly
+        ? '<span class="proto-name" title="Prototype">' + escapeHtml(prototypeName(protoSrc)) + '</span>'
+        : '<select id="srcSelect" aria-label="Prototype">' + prototypeOptions(protoList, protoSrc) + '</select>') +
+      '<button class="warn-chip" id="trackerWarn" hidden>&#9888; tracker.js not found</button>' +
+      (viewOnly ? '' : '<button class="ghost" id="restartBtn" title="Reloads the prototype on the participant\'s phone">&#8635; Restart prototype</button>') +
+      '<div class="pop"><button class="ghost" id="shareBtn" aria-expanded="false">Share</button>' +
+        '<div class="popover" id="sharePop" hidden>' +
+          (viewOnly ? '' :
+            '<div class="pop-label">Participant link</div>' +
+            '<div class="link-row"><input readonly id="playUrl" value="' + escapeHtml(playLink()) + '"><button class="ghost" data-copy="playUrl">Copy</button></div>' +
+            '<div id="qrCode" class="qr"></div>' +
+            '<a href="' + escapeHtml(previewLink()) + '" target="_blank" rel="noopener">Preview as participant &#x2197;</a>' +
+            '<p class="hint">Opens the prototype the way the participant sees it. Nothing is recorded and the session stays free.</p>') +
+          '<div class="pop-label">Observer link</div>' +
+          '<div class="link-row"><input readonly id="watchUrl" value="' + escapeHtml(observerLink()) + '"><button class="ghost" data-copy="watchUrl">Copy</button></div>' +
+          '<p class="hint">View only' + (sessionProject ? ', and it follows this project to each new participant.' : '.') + ' Anyone with the link can watch.</p>' +
+          '<span id="copyMsg" class="copied"></span>' +
+        '</div></div>' +
+      '<div class="pop"><button class="ghost icon-btn" id="settingsBtn" aria-label="Settings" aria-expanded="false">&#9881;</button>' +
+        '<div class="popover" id="settingsPop" hidden>' +
+          '<div class="pop-label">Tap indicator on your mirror</div>' +
+          '<label class="field">Size (<span id="rsVal">' + rippleSize + '</span>px)<input id="rsInput" type="range" min="10" max="100" step="2" value="' + rippleSize + '"></label>' +
+          '<label class="field">Color<input id="rcInput" type="color" value="' + escapeHtml(rippleColor) + '"></label>' +
+          '<label class="field">How long it stays (<span id="rdVal">' + rippleDuration + '</span>ms)<input id="rdInput" type="range" min="200" max="4000" step="100" value="' + rippleDuration + '"></label>' +
+          (viewOnly ? '' :
+            '<div class="pop-label">Participant\'s phone</div>' +
+            '<label class="check"><input type="checkbox" id="showTapChk"' + (showTapOnTester ? ' checked' : '') + '> Show taps on the participant\'s phone</label>' +
+            '<p class="hint">They see a dot where they tap. Off by default, since it can change how people behave.</p>') +
+        '</div></div>' +
+    '</div>' +
+    '<div class="main">' +
+      '<aside class="sidebar" id="sidebar"></aside>' +
+      '<section class="mirror-col">' +
+        '<div class="mirror-box" id="mirrorBox"><div class="frame-wrap" id="mirrorWrap"><iframe id="mirrorFrame" title="Live mirror of the participant\'s screen"></iframe>' +
+          '<div class="waiting" id="waitingMsg">Waiting for the participant to open the link&hellip;</div>' +
+        '</div></div>' +
+        '<span class="status-dot" id="statusDot" hidden></span>' +
+      '</section>' +
+      '<section class="heat-col" id="heatCol">' +
+        '<div class="stats-row" id="statsRow"></div>' +
+        '<div class="insight" id="insight" style="display:none;"></div>' +
+        '<div class="heat-head"><h2>Heatmaps</h2>' +
+          '<span class="legend"><span style="color:#ff2d2d;">&#9679;</span> taps <span style="color:#3385ff;">&#9679;</span> page scroll</span>' +
+          '<span class="spacer"></span>' +
+          '<button class="ghost" id="sortBtn"></button>' +
+          '<button class="ghost" id="exportCsvBtn" title="Raw data, one row per event">CSV</button>' +
+          '<button class="ghost" id="sessionZipBtn" title="Every screen as a PNG, plus the CSV">Download zip</button>' +
+          '<span id="sessionZipMsg" class="zip-msg"></span>' +
         '</div>' +
-        '<button class="ghost" id="restartBtn">Restart tester&rsquo;s prototype</button>' +
-      '</div>' +
-      '<p class="footer-note" style="margin-top:10px;text-align:left;">Choosing a prototype here applies immediately - the tester link doesn\'t need to change.</p>' +
-      '<div id="externalNote" class="external-note" style="display:' + (isExternal(protoSrc) ? 'block' : 'none') + ';">' +
-        '<b>Prototype hosted elsewhere:</b> add this line to <i>every</i> page of it (before <code>&lt;/body&gt;</code>), or taps and scrolls won\'t be recorded:' +
-        '<div class="link-row" style="margin-top:6px;"><input readonly id="trackerSnippet" value="' + escapeHtml(trackerSnippet()) + '"><button class="copy-btn ghost" data-copy="trackerSnippet">Copy</button></div>' +
-        '<div id="trackerStatus" class="tracker-status"></div>' +
-      '</div>' +
-    '</div>' +
+        '<div class="report-grid" id="reportGrid"></div>' +
+        '<div class="review" id="reviewPanel" hidden></div>' +
+      '</section>' +
+    '</div>';
 
-    '<div class="panel">' +
-      '<h2>Links</h2>' +
-      '<div class="link-row"><label>Tester link</label><input readonly id="playUrl" value="' + playLink() + '"><button class="copy-btn" data-copy="playUrl">Copy</button></div>' +
-      '<div class="link-row"><label>Watch link</label><input readonly id="watchUrl" value="' + watchLink() + '"><button class="copy-btn ghost" data-copy="watchUrl">Copy</button></div>' +
-      '<div class="tester-row"><span id="testerStatus" class="tester-status"></span> <button class="ghost" id="releaseBtn" style="display:none;">Let someone else join</button></div>' +
-      '<button class="ghost" id="newSessionBtn">Start new session</button>' +
-      '<button class="ghost" id="qrToggleBtn">' + (showQr ? 'Hide QR code' : 'Show QR code') + '</button>' +
-      '<span id="copyMsg" class="copied"></span>' +
-      '<div id="qrWrap" style="display:' + (showQr ? 'block' : 'none') + ';margin-top:12px;">' +
-        '<div id="qrCode" style="display:inline-block;background:#fff;padding:12px;border-radius:10px;line-height:0;"></div>' +
-        '<p class="footer-note" style="text-align:left;margin-top:6px;">Scan to open the tester link on a phone &mdash; quicker than typing or copy-pasting it over.</p>' +
-      '</div>' +
-    '</div>' +
+  updateTitle();
+  updateTesterStatus();
+  renderSidebar(supabase);
 
-    '<div class="panel">' +
-      '<h2>Mirror &amp; tap indicator</h2>' +
-      '<label style="display:flex;align-items:center;gap:8px;margin-bottom:12px;font-size:0.85rem;">' +
-        '<input type="checkbox" id="showTapChk"' + (showTapOnTester ? ' checked' : '') + '> Also show the tap indicator on the tester\'s own screen' +
-      '</label>' +
-      '<div class="setup-form">' +
-        '<div><label>Mirror width</label><input id="wInput" style="width:70px" value="' + W + '"></div>' +
-        '<div><label>Mirror height</label><input id="hInput" style="width:70px" value="' + H + '"></div>' +
-        '<div><label>Indicator size (<span id="rsVal">' + rippleSize + '</span>px)</label><input id="rsInput" type="range" min="10" max="100" step="2" style="width:140px" value="' + rippleSize + '"></div>' +
-        '<div><label>Indicator color</label><input id="rcInput" type="color" style="width:50px;padding:2px;" value="' + rippleColor + '"></div>' +
-        '<div><label>Indicator permanence (<span id="rdVal">' + rippleDuration + '</span>ms)</label><input id="rdInput" type="range" min="200" max="4000" step="100" style="width:140px" value="' + rippleDuration + '"></div>' +
-        '<button id="applyBtn">Apply</button>' +
-      '</div>' +
-      '<p class="footer-note" style="margin-top:10px;text-align:left;">Size, color and permanence are on your side only. Mirror width/height auto-match the tester\'s device once they connect; only change these to override that.</p>' +
-    '</div>' +
+  // Narrow windows: the sidebar is a drawer.
+  document.getElementById('sideToggle').addEventListener('click', function () {
+    document.getElementById('sidebar').classList.toggle('open');
+  });
+  document.querySelector('.main').addEventListener('click', function (e) {
+    if (!e.target.closest('#sidebar')) document.getElementById('sidebar').classList.remove('open');
+  });
 
-    '<div class="layout">' +
-      '<div class="col">' +
-        '<div class="panel">' +
-          '<h2><span class="status-dot" id="statusDot"></span>Live mirror</h2>' +
-          '<div class="stage"><div class="frame-wrap" id="mirrorWrap"><iframe id="mirrorFrame"></iframe>' +
-            '<div class="waiting" id="waitingMsg">Waiting for tester to open the link&hellip;</div>' +
-          '</div></div>' +
-        '</div>' +
-      '</div>' +
-      '<div class="col">' +
-        '<div class="panel">' +
-          '<h2>Session stats</h2>' +
-          '<div class="stats-row" id="statsRow"></div>' +
-          '<div class="insight" id="insight" style="display:none;"></div>' +
-        '</div>' +
-      '</div>' +
-    '</div>' +
+  const nameBtn = document.getElementById('participantName');
+  if (!viewOnly) nameBtn.addEventListener('click', function () {
+    renameDialog(supabase, { id: sessionId, participant: sessionParticipant, label: sessionLabel, project: sessionProject });
+  });
 
-    '<div class="panel">' +
-      '<h2>Heatmap report</h2>' +
-      '<p class="footer-note" style="margin:0 0 10px;text-align:left;"><span style="color:#ff2d2d;">&#9679;</span> taps &nbsp; <span style="color:#3385ff;">&#9679;</span> scroll position (whole-page scroll only)</p>' +
-      '<button class="ghost" id="exportCsvBtn" style="margin-bottom:14px;">Export raw data (CSV)</button>' +
-      '<button class="ghost" id="sessionZipBtn" style="margin-bottom:14px;">Download all heatmaps (zip)</button>' +
-      '<span id="sessionZipMsg" class="zip-msg"></span>' +
-      '<div class="report-grid" id="reportGrid"></div>' +
-    '</div>' +
-
-    '<div class="panel">' +
-      '<h2>Past sessions</h2>' +
-      '<label style="display:flex;align-items:center;gap:8px;font-size:0.85rem;margin-bottom:10px;"><input type="checkbox" id="mineOnly"' + (localStorage.getItem('uxlt-mine-only') === '1' ? ' checked' : '') + '> Only sessions opened in this browser</label>' +
-      '<button class="ghost" id="historyRefresh" style="margin-bottom:10px;">Refresh</button>' +
-      '<div id="historyList">Loading&hellip;</div>' +
-    '</div>' +
-
-    '<p class="footer-note">This session\'s data is stored under session code ' + sessionId + '.</p>';
+  // Popovers: one open at a time, closed by clicking elsewhere or Escape.
+  function closePops(except) {
+    document.querySelectorAll('.popover').forEach(function (pop) {
+      if (pop === except) return;
+      pop.hidden = true;
+      const b = pop.parentElement.querySelector('button');
+      if (b) b.setAttribute('aria-expanded', 'false');
+    });
+  }
+  document.querySelectorAll('.pop > button').forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      const pop = btn.parentElement.querySelector('.popover');
+      closePops(pop);
+      pop.hidden = !pop.hidden;
+      btn.setAttribute('aria-expanded', String(!pop.hidden));
+      if (!pop.hidden && pop.id === 'sharePop') renderQrCode();
+    });
+  });
+  if (!window.__uxltPopsBound) {
+    window.__uxltPopsBound = true;
+    document.addEventListener('click', function (e) { if (!e.target.closest('.pop')) closePops(); });
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closePops(); });
+  }
 
   document.querySelectorAll('[data-copy]').forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -655,30 +970,23 @@ async function render(supabase) {
       try { navigator.clipboard.writeText(input.value); } catch (e) {}
       try { document.execCommand('copy'); } catch (e) {}
       const msg = document.getElementById('copyMsg');
-      msg.textContent = 'Copied!';
+      msg.textContent = 'Copied';
       setTimeout(function () { msg.textContent = ''; }, 1500);
     });
   });
-  document.getElementById('newSessionBtn').addEventListener('click', async function () {
-    // Pick a code no earlier session has used, so a new session can never
-    // land on top of an old one's data. (This session stays in Past sessions.)
-    let code = genCode();
-    for (let i = 0; i < 5; i++) {
-      const { data } = await supabase.from('sessions').select('id').eq('id', code);
-      if (!data || !data.length) break;
-      code = genCode();
-    }
-    const u = new URL(location.href);
-    u.search = '';
-    u.searchParams.set('session', code);
-    if (protoSrc) u.searchParams.set('src', protoSrc);
-    if (sessionProject) u.searchParams.set('project', sessionProject);
-    u.searchParams.set('w', W);
-    u.searchParams.set('h', H);
-    location.href = u.toString();
-  });
-  document.getElementById('restartBtn').addEventListener('click', function () {
-    supabase.from('sessions').update({ restart_at: Date.now() }).eq('id', sessionId).then(function (res) {
+  function renderQrCode() {
+    const el = document.getElementById('qrCode');
+    if (!el || el.hasChildNodes()) return;
+    try {
+      if (window.QRCode) new window.QRCode(el, { text: playLink(), width: 140, height: 140, colorDark: '#1d1d1f', colorLight: '#ffffff' });
+    } catch (e) {}
+  }
+
+  const restartBtn = document.getElementById('restartBtn');
+  if (restartBtn) restartBtn.addEventListener('click', function () {
+    const at = Date.now();
+    lastRestartWrite = at; lastRestartSeen = at;
+    supabase.from('sessions').update({ restart_at: at }).eq('id', sessionId).then(function (res) {
       if (res.error) console.warn(res.error);
     });
     resetMirror();
@@ -698,149 +1006,79 @@ async function render(supabase) {
     } catch (e) { console.warn(e); msg.textContent = 'Could not make the zip.'; }
     btn.disabled = false;
   });
-  const projectZipBtn = document.getElementById('projectZipBtn');
-  if (projectZipBtn) projectZipBtn.addEventListener('click', function () { downloadProjectZip(supabase); });
 
-  updateTesterStatus();
-  document.getElementById('releaseBtn').addEventListener('click', function () {
-    if (!confirm('Let someone else join this session?\n\nThe current participant\'s screen will stop and they\'ll see a "handed to another participant" message. Their taps so far stay in this session.')) return;
-    supabase.from('sessions').update({ tester_id: null }).eq('id', sessionId).then(function (res) {
-      if (res.error) { console.warn(res.error); return; }
-      testerId = null;
-      updateTesterStatus();
-    });
-  });
-
-  const labelInput = document.getElementById('sessionLabel');
-  if (labelInput) {
-    const saveLabel = function () {
-      const v = labelInput.value.trim();
-      if (v === sessionLabel) return;
-      sessionLabel = v;
-      supabase.from('sessions').update({ label: v || null }).eq('id', sessionId).then(function (res) {
-        const msg = document.getElementById('labelSaved');
-        if (res.error) { console.warn(res.error); if (msg) msg.textContent = 'Not saved'; return; }
-        if (msg) { msg.textContent = 'Saved'; setTimeout(function () { msg.textContent = ''; }, 1500); }
-        loadHistory(supabase);
-      });
-    };
-    labelInput.addEventListener('change', saveLabel);
-    labelInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') labelInput.blur(); });
-  }
-
-  // Project and participant: saved on their own, and the session name
-  // follows them as long as nobody renamed the session by hand.
-  ['sessionProject', 'sessionParticipant'].forEach(function (fieldId) {
-    const input = document.getElementById(fieldId);
-    if (!input) return;
-    input.addEventListener('change', function () {
-      const v = input.value.trim();
-      const oldAuto = autoName(sessionProject, sessionParticipant);
-      const followsAuto = !sessionLabel || sessionLabel === oldAuto;
-      const patch = {};
-      if (fieldId === 'sessionProject') { if (v === sessionProject) return; sessionProject = v; patch.project = v || null; }
-      else { if (v === sessionParticipant) return; sessionParticipant = v; patch.participant = v || null; }
-      if (followsAuto) {
-        sessionLabel = autoName(sessionProject, sessionParticipant);
-        patch.label = sessionLabel || null;
-        if (labelInput) labelInput.value = sessionLabel;
-      }
-      supabase.from('sessions').update(patch).eq('id', sessionId).then(function (res) {
-        const msg = document.getElementById('labelSaved');
-        if (res.error) { console.warn(res.error); if (msg) msg.textContent = 'Not saved'; return; }
-        if (msg) { msg.textContent = 'Saved'; setTimeout(function () { msg.textContent = ''; }, 1500); }
-        loadHistory(supabase);
-      });
-    });
-    input.addEventListener('keydown', function (e) { if (e.key === 'Enter') input.blur(); });
-  });
-
-  const mineOnly = document.getElementById('mineOnly');
-  mineOnly.addEventListener('change', function () {
-    try { localStorage.setItem('uxlt-mine-only', mineOnly.checked ? '1' : '0'); } catch (e) {}
-    loadHistory(supabase);
-  });
-  document.getElementById('historyRefresh').addEventListener('click', function () { loadHistory(supabase); });
-  if (!exportMode) loadHistory(supabase);
-
-  const qrToggleBtn = document.getElementById('qrToggleBtn');
-  const qrWrap = document.getElementById('qrWrap');
-  const qrCodeEl = document.getElementById('qrCode');
-  function renderQrCode() {
-    qrCodeEl.innerHTML = '';
-    try {
-      if (window.QRCode) new window.QRCode(qrCodeEl, { text: playLink(), width: 160, height: 160, colorDark: '#1d1d1f', colorLight: '#ffffff' });
-    } catch (e) {}
-  }
-  if (showQr) renderQrCode();
-  qrToggleBtn.addEventListener('click', function () {
-    showQr = !showQr;
-    syncUrl();
-    qrWrap.style.display = showQr ? 'block' : 'none';
-    qrToggleBtn.textContent = showQr ? 'Hide QR code' : 'Show QR code';
-    if (showQr && !qrCodeEl.hasChildNodes()) renderQrCode();
-  });
-
-  const rsInput = document.getElementById('rsInput');
-  const rsVal = document.getElementById('rsVal');
-  rsInput.addEventListener('input', function () { rsVal.textContent = rsInput.value; });
-
-  const rdInput = document.getElementById('rdInput');
-  const rdVal = document.getElementById('rdVal');
-  rdInput.addEventListener('input', function () { rdVal.textContent = rdInput.value; });
-
-  const srcSelect = document.getElementById('srcSelect');
-  const customWrap = document.getElementById('customWrap');
-  if (srcSelect) {
-    srcSelect.addEventListener('change', function () {
-      if (srcSelect.value === '__custom__') {
-        customWrap.style.display = 'block';
-      } else {
-        customWrap.style.display = 'none';
-        switchPrototype(supabase, srcSelect.value);
-      }
+  // Heatmap order: first screen first, or the latest one first.
+  const sortBtn = document.getElementById('sortBtn');
+  function applySort() {
+    sortBtn.textContent = heatLatestFirst ? '↓ Latest first' : '↑ First first';
+    Object.keys(reportCells).forEach(function (k) {
+      const rec = reportCells[k];
+      rec.el.style.order = String(heatLatestFirst ? -rec.idx : rec.idx);
     });
   }
-  const srcInput = document.getElementById('srcInput');
-  const srcError = document.getElementById('srcError');
-  function showSrcError(text) {
-    srcError.textContent = text;
-    srcInput.classList.toggle('invalid', !!text);
-    if (text) srcInput.focus();
-  }
-  srcInput.addEventListener('input', function () { showSrcError(''); });
-  srcInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') useCustomBtn.click(); });
-  const useCustomBtn = document.getElementById('useCustomBtn');
-  useCustomBtn.addEventListener('click', async function () {
-    const p = srcInput.value.trim();
-    if (!p) { showSrcError('Type the path of a prototype first, e.g. prototypes/demo/index.html, or paste a full https:// URL.'); return; }
-    if (/^[a-z]+:/i.test(p) && !/^https?:\/\//i.test(p)) { showSrcError('Only http:// and https:// URLs work.'); return; }
-    if (!isExternal(p)) {
-      // Same-origin file: check it actually exists before sending the tester
-      // to it. Paths are case-sensitive on GitHub Pages ("demo" ≠ "Demo").
-      useCustomBtn.disabled = true;
-      let ok = false;
-      try { ok = (await fetch(resolveHref(p), { method: 'HEAD', cache: 'no-store' })).ok; } catch (e) {}
-      useCustomBtn.disabled = false;
-      if (!ok) { showSrcError('No file at "' + p + '". Check the spelling - upper and lower case matter.'); return; }
-    }
-    showSrcError('');
-    switchPrototype(supabase, p);
+  // (reportCells is declared further down, so only the label is set here.)
+  sortBtn.textContent = heatLatestFirst ? '\u2193 Latest first' : '\u2191 First first';
+  sortBtn.addEventListener('click', function () {
+    heatLatestFirst = !heatLatestFirst;
+    try { localStorage.setItem('uxlt-heat-sort', heatLatestFirst ? 'latest' : 'first'); } catch (e) {}
+    applySort();
   });
-  document.getElementById('showTapChk').addEventListener('change', function () {
+
+  // Tap indicator settings apply straight away.
+  function applyIndicator() {
+    document.documentElement.style.setProperty('--ripple-size', rippleSize + 'px');
+    document.documentElement.style.setProperty('--ripple-rgb', hexToRgb(rippleColor));
+    document.documentElement.style.setProperty('--ripple-duration', rippleDuration + 'ms');
+    saveIndicator();
+  }
+  document.getElementById('rsInput').addEventListener('input', function () { rippleSize = Number(this.value) || 34; document.getElementById('rsVal').textContent = rippleSize; applyIndicator(); });
+  document.getElementById('rcInput').addEventListener('input', function () { rippleColor = this.value || '#ff4040'; applyIndicator(); });
+  document.getElementById('rdInput').addEventListener('input', function () { rippleDuration = Number(this.value) || 800; document.getElementById('rdVal').textContent = rippleDuration; applyIndicator(); });
+  const showTapChk = document.getElementById('showTapChk');
+  if (showTapChk) showTapChk.addEventListener('change', function () {
     showTapOnTester = this.checked;
     supabase.from('sessions').update({ show_tap: showTapOnTester }).eq('id', sessionId).then(function () {});
   });
-  document.getElementById('applyBtn').addEventListener('click', function () {
-    W = Number(document.getElementById('wInput').value) || 430;
-    H = Number(document.getElementById('hInput').value) || 900;
-    manualSize = true;
-    rippleSize = Number(document.getElementById('rsInput').value) || 34;
-    rippleColor = document.getElementById('rcInput').value || '#ff4040';
-    rippleDuration = Number(document.getElementById('rdInput').value) || 800;
-    syncUrl();
-    render(supabase);
+
+  // Prototype switcher; "Other path or URL…" opens a small dialog.
+  const srcSelect = document.getElementById('srcSelect');
+  if (srcSelect) srcSelect.addEventListener('change', function () {
+    if (srcSelect.value !== '__custom__') { switchPrototype(supabase, srcSelect.value); return; }
+    srcSelect.value = protoSrc || '';
+    openCustomPrototype();
   });
+  const trackerWarn = document.getElementById('trackerWarn');
+  trackerWarn.addEventListener('click', function () { if (viewOnly) toast('Ask the researcher to add tracker.js to the prototype.'); else openCustomPrototype(); });
+  function openCustomPrototype() {
+    const d = openDialog(
+      '<h2>Other prototype</h2>' +
+      '<label class="field">A path in this repo, or the full URL of a prototype hosted elsewhere<input id="cpInput" placeholder="prototypes/demo/index.html or https://…" value="' + escapeHtml(isExternal(protoSrc) || !protoList.some(function (x) { return x.path === protoSrc; }) ? protoSrc : '') + '"></label>' +
+      '<div class="form-error" id="cpError" role="alert"></div>' +
+      '<div class="external-note"><b>Hosted elsewhere?</b> Add this line to every page of it, before <code>&lt;/body&gt;</code>, or nothing is recorded:' +
+        '<div class="link-row" style="margin-top:6px;"><input readonly id="cpSnippet" value="' + escapeHtml(trackerSnippet()) + '"><button class="ghost" id="cpCopy">Copy</button></div>' +
+        (isExternal(protoSrc) ? '<div id="trackerStatus" class="tracker-status"></div>' : '') +
+      '</div>' +
+      '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button id="cpUse">Use this prototype</button></div>');
+    if (isExternal(protoSrc) && trackerOk !== null) setTrackerStatus(trackerOk);
+    const input = d.el.querySelector('#cpInput'), err = d.el.querySelector('#cpError');
+    input.addEventListener('input', function () { err.textContent = ''; });
+    input.addEventListener('keydown', function (e) { if (e.key === 'Enter') d.el.querySelector('#cpUse').click(); });
+    d.el.querySelector('#cpCopy').addEventListener('click', function () {
+      const sn = d.el.querySelector('#cpSnippet'); sn.select();
+      try { navigator.clipboard.writeText(sn.value); } catch (e) {}
+      try { document.execCommand('copy'); } catch (e) {}
+      this.textContent = 'Copied';
+    });
+    d.el.querySelector('#cpUse').addEventListener('click', async function () {
+      const v = input.value.trim();
+      this.disabled = true;
+      const problem = await prototypeProblem(v);
+      this.disabled = false;
+      if (problem) { err.textContent = problem; return; }
+      d.close();
+      switchPrototype(supabase, v);
+    });
+  }
 
   document.documentElement.style.setProperty('--ripple-size', rippleSize + 'px');
   document.documentElement.style.setProperty('--ripple-rgb', hexToRgb(rippleColor));
@@ -851,18 +1089,26 @@ async function render(supabase) {
   const mirrorFrame = document.getElementById('mirrorFrame');
   const waitingMsg = document.getElementById('waitingMsg');
   const statusDot = document.getElementById('statusDot');
+  const mirrorBox = document.getElementById('mirrorBox');
   mirrorWrap.style.width = W + 'px';
   mirrorWrap.style.height = H + 'px';
 
+  // The mirror is always the participant's own screen size, scaled to fit
+  // its column.
   function fitMirror() {
-    const stageEl = mirrorWrap.parentElement;
-    const availW = stageEl.clientWidth - 40;
-    const availH = 560;
-    const scale = Math.min(1, availW / W, availH / H);
+    const col = mirrorBox.parentElement;
+    const availW = col.clientWidth - 24, availH = col.clientHeight - 24;
+    const scale = Math.max(0.2, Math.min(1, availW / W, availH / H));
     mirrorWrap.style.transform = 'scale(' + scale + ')';
+    mirrorBox.style.width = Math.round(W * scale) + 'px';
+    mirrorBox.style.height = Math.round(H * scale) + 'px';
   }
   fitMirror();
-  window.addEventListener('resize', fitMirror);
+  window.__uxltFit = fitMirror;
+  if (!window.__uxltFitBound) {
+    window.__uxltFitBound = true;
+    window.addEventListener('resize', function () { if (window.__uxltFit) window.__uxltFit(); });
+  }
 
   let mirrorCurrent = null;
   let mirrorReady = false;
@@ -962,15 +1208,19 @@ async function render(supabase) {
   // prototype's screen. No hello within a few seconds = nothing will be
   // recorded from the tester either, so say so.
   function setTrackerStatus(ok) {
+    trackerOk = ok;
+    const chip = document.getElementById('trackerWarn');
+    if (chip) chip.hidden = ok;
     const el = document.getElementById('trackerStatus');
     if (!el) return;
     el.className = 'tracker-status ' + (ok ? 'ok' : 'missing');
     el.textContent = ok
       ? '✓ tracker.js found on this prototype.'
-      : '⚠ tracker.js not found on this prototype (or the site doesn\'t allow being embedded), so nothing will be recorded. Add the line above and reload.';
+      : '⚠ tracker.js not found on this prototype (or the site doesn\'t allow being embedded), so nothing will be recorded. Add the line above and publish it again.';
   }
   if (trackerProbe) { trackerProbe.cleanup(); trackerProbe = null; }
-  if (isExternal(protoSrc)) {
+  trackerOk = null;
+  if (isExternal(protoSrc) && !exportMode) {
     const probe = document.createElement('iframe');
     probe.setAttribute('aria-hidden', 'true');
     probe.tabIndex = -1;
@@ -1114,10 +1364,12 @@ async function render(supabase) {
         '<canvas width="' + THUMB_W + '" height="' + thumbH + '"></canvas>' +
       '</div>' +
       '<div class="label">' + escapeHtml(describeScreen(screenId)) + ' &mdash; <span class="count">0</span> taps &middot; <span class="scrollcount">0</span> scroll</div>' +
-      '<button class="ghost dl-png-btn" style="margin-top:6px;font-size:0.72rem;padding:4px 10px;">Download PNG</button>';
+      '<button class="ghost dl-png-btn">PNG</button>';
+    const idx = Object.keys(reportCells).length;
+    cell.style.order = String(heatLatestFirst ? -idx : idx);
     reportGrid.appendChild(cell);
     const iframeEl = cell.querySelector('iframe');
-    const rec = { el: cell, canvas: cell.querySelector('canvas'), count: cell.querySelector('.count'), scrollCount: cell.querySelector('.scrollcount'), loaded: false };
+    const rec = { el: cell, idx: idx, canvas: cell.querySelector('canvas'), count: cell.querySelector('.count'), scrollCount: cell.querySelector('.scrollcount'), loaded: false };
     reportCells[screenId] = rec;
     iframeEl.addEventListener('load', function () { rec.loaded = true; });
 
@@ -1282,9 +1534,9 @@ async function render(supabase) {
     const missRate = taps.length ? Math.round(100 * (taps.length - hits.length) / taps.length) : 0;
 
     document.getElementById('statsRow').innerHTML =
-      '<div class="stat"><b>' + taps.length + '</b>Total taps</div>' +
+      '<div class="stat"><b>' + taps.length + '</b>Taps</div>' +
       '<div class="stat"><b>' + missRate + '%</b>Miss rate</div>' +
-      '<div class="stat"><b>' + durationSec + 's</b>Session length</div>';
+      '<div class="stat"><b>' + fmtDuration(durationSec) + '</b>Length</div>';
 
     const insight = document.getElementById('insight');
     const byScreen = {};
