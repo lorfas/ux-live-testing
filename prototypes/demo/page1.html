@@ -2,18 +2,27 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Demo Page 1</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Demo Page 1 – Scroll</title>
 <style>
-  body{font-family:-apple-system,sans-serif;margin:0;padding:32px 20px;background:#fff;color:#1d1d1f;}
-  h2{margin:0 0 6px;}
-  p{color:#6e6e76;font-size:0.85rem;margin:0 0 24px;}
-  a.back{display:inline-block;color:#6e6e76;text-decoration:none;font-size:0.85rem;border:1px solid #e2e2e6;
-         border-radius:8px;padding:8px 14px;}
+  body{font-family:-apple-system,sans-serif;margin:0;padding:24px 20px;color:#1d1d1f;}
+  h2{margin:0 0 6px;} p{color:#6e6e76;font-size:0.85rem;margin:0 0 16px;}
+  .chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:16px;}
+  .chip{flex:none;padding:8px 14px;border-radius:999px;background:#ececf6;font-size:0.85rem;}
+  .box{height:180px;overflow-y:auto;border:1px solid #ddd;border-radius:12px;margin-bottom:16px;}
+  .box div{padding:12px;border-bottom:1px solid #eee;}
+  .row{padding:18px 16px;margin-bottom:10px;border-radius:12px;background:#f4f4f8;}
+  button{padding:14px;width:100%;border:0;border-radius:12px;background:#5b5bd6;color:#fff;font-weight:700;}
 </style>
 </head>
 <body>
-<h2>This is page 1</h2>
-<p>Some placeholder content for page 1.</p>
-<a class="back" href="index.html">&larr; Back</a>
+<a href="index.html" style="display:inline-block;margin-bottom:16px;color:#6e6e76;text-decoration:none;font-size:0.85rem;border:1px solid #e2e2e6;border-radius:8px;padding:8px 14px;">&larr; Back</a>
+<h2>Scroll test</h2>
+<p>A long page with a horizontal chip row and an inner scroll box, for checking that scrolling mirrors correctly. Includes tracker.js, so the demo also works when opened from another origin.</p>
+<div class="chips"><div class="chip">Category 1</div><div class="chip">Category 2</div><div class="chip">Category 3</div><div class="chip">Category 4</div><div class="chip">Category 5</div><div class="chip">Category 6</div><div class="chip">Category 7</div><div class="chip">Category 8</div><div class="chip">Category 9</div><div class="chip">Category 10</div><div class="chip">Category 11</div><div class="chip">Category 12</div><div class="chip">Category 13</div><div class="chip">Category 14</div><div class="chip">Category 15</div></div>
+<div class="box" id="innerBox"><div>Box line 1</div><div>Box line 2</div><div>Box line 3</div><div>Box line 4</div><div>Box line 5</div><div>Box line 6</div><div>Box line 7</div><div>Box line 8</div><div>Box line 9</div><div>Box line 10</div><div>Box line 11</div><div>Box line 12</div><div>Box line 13</div><div>Box line 14</div><div>Box line 15</div><div>Box line 16</div><div>Box line 17</div><div>Box line 18</div><div>Box line 19</div><div>Box line 20</div></div>
+<div class="row">Item 1</div><div class="row">Item 2</div><div class="row">Item 3</div><div class="row">Item 4</div><div class="row">Item 5</div><div class="row">Item 6</div><div class="row">Item 7</div><div class="row">Item 8</div><div class="row">Item 9</div><div class="row">Item 10</div><div class="row">Item 11</div><div class="row">Item 12</div><div class="row">Item 13</div><div class="row">Item 14</div><div class="row">Item 15</div><div class="row">Item 16</div><div class="row">Item 17</div><div class="row">Item 18</div><div class="row">Item 19</div><div class="row">Item 20</div><div class="row">Item 21</div><div class="row">Item 22</div><div class="row">Item 23</div><div class="row">Item 24</div><div class="row">Item 25</div><div class="row">Item 26</div><div class="row">Item 27</div><div class="row">Item 28</div><div class="row">Item 29</div><div class="row">Item 30</div><div class="row">Item 31</div><div class="row">Item 32</div><div class="row">Item 33</div><div class="row">Item 34</div><div class="row">Item 35</div><div class="row">Item 36</div><div class="row">Item 37</div><div class="row">Item 38</div><div class="row">Item 39</div><div class="row">Item 40</div>
+<button>Done</button>
+<script src="../../tracker.js"></script>
 </body>
 </html>

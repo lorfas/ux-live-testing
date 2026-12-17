@@ -58,6 +58,4 @@ Without it everything still works; taps are then replayed by screen position, an
 
 ## Test prototypes
 
-`prototypes/State Test` has a toggle, checkbox, filter chips with a counter, a text field, a slider and a swipe carousel moved with `transform`.
-
-`prototypes/Scroll Test` is a long page with a sideways row and an inner scroll box, for checking scroll mirroring. Open it from `127.0.0.1` while the dashboard runs on `localhost` to test the "hosted elsewhere" path locally.
+`prototypes/demo` is the test prototype for the live mirror. Page 1 is a long page with a sideways row and an inner scroll box, for checking scroll mirroring. Page 2 has a toggle, checkbox, filter chips with a counter, a text field, a slider and a swipe carousel moved with `transform`, for checking state mirroring. Open it from `127.0.0.1` while the dashboard runs on `localhost` to test the "hosted elsewhere" path locally.
