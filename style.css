@@ -218,3 +218,20 @@ a.btn.ghost{background:var(--accent-soft); color:var(--accent);}
 .proto-group-head{display:none; align-items:baseline; gap:6px; padding-bottom:8px; margin-bottom:12px; border-bottom:1px solid var(--border); font-size:0.9rem;}
 .report-groups.multi .proto-group-head{display:flex;}
 .proto-group-head .pop-label{margin:0;}
+/* Delete participant */
+button.danger{background:#c62828; color:#fff;}
+.danger-ghost{color:#c62828 !important;}
+.dialog-actions .danger-link{color:#c62828; align-self:center;}
+.dialog p{font-size:0.88rem; line-height:1.45; margin:6px 0;}
+/* "I'm running this session" lock */
+#runBtn{margin:0; padding:6px 12px; font-size:0.8rem;}
+#runBtn[hidden], .badge[hidden]{display:none;}
+.topbar select:disabled, .topbar button:disabled{opacity:0.45; cursor:not-allowed;}
+/* Hidden form fields (the class sets display, which would beat [hidden]) */
+.field[hidden]{display:none;}
+.small-btn{margin:0; padding:4px 10px; font-size:0.75rem;}
+.small-btn[hidden]{display:none;}
+.deleted-list{margin-top:14px; font-size:0.8rem; color:var(--muted);}
+.deleted-list summary{cursor:pointer; padding:4px 0;}
+.drow{display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 8px;}
+.drow .pname{color:var(--muted); font-weight:500;}

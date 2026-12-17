@@ -27,7 +27,10 @@ The dashboard: a top bar (participant name, status, prototype, restart, Share, s
 
 - **Every session belongs to a project.** Sessions from before projects existed are under "Sessions before projects" in the project picker; open one and use **Move to project** to file it.
 - **Names.** A session is named after its participant. Click the name in the top bar (or **Rename** in a past session's popup) to change it.
-- **One participant per session.** The first device to open the participant link gets the session; anyone else is told it's in use. The same device can reload and get back in, but a second tab on that device is turned away (it would record every tap twice). If the participant has to switch device, click **Let someone else join** in the sidebar.
+- **One participant per session.** The first device to open the participant link gets the session; anyone else is told it's in use. The same device can reload and get back in, but a second tab on that device is turned away (it would record every tap twice). If the participant has to switch device, or gets "someone else is already taking part", click **Reset connection** next to the status at the top, then they open the link again.
+- **End session** (sidebar) closes the session without starting a new one: the participant's screen shows "Session ended" and nobody can join with that link any more. **Reopen session** lets someone in again.
+- **Watching vs. running.** A dashboard opened on a session it didn't start shows it as "Watching": the prototype, restart, end and participant controls are off, so a colleague opening the project can't change the test by accident. **I'm running this session** turns them on in that browser.
+- **Delete participant** (rename dialog, or the review popup) hides a participant from the project, lists and downloads, with a reason (no-show, test session, other) and an optional note. They're listed under **Deleted** at the bottom of the participant list, where they can be restored (see the database setup below).
 - **Observers.** **Share → Observer link** opens a view-only dashboard (mirror, stats, heatmaps; no prototype switching, restart, renaming or handing over). For a project it follows along to each new participant automatically. Any number of people can watch. It isn't access control: there's no login, so anyone with a link can open the full dashboard.
 - **Several dashboards at once.** If another dashboard changes the prototype or restarts it, everyone watching sees a short notice.
 
@@ -66,6 +69,18 @@ alter table public.events add column if not exists sel text;
 ```
 
 Without it everything still works; taps are then replayed by screen position, and the live state sync corrects most resulting differences.
+
+### One-time database setup for deleting participants
+
+"Delete participant" (in the rename dialog and the review popup) hides a session from every list, project and download, but keeps its data, so a mistake can be undone: use **Restore** under "Deleted" in the participant list. Run this once in Supabase → SQL Editor:
+
+```sql
+alter table public.sessions
+  add column if not exists deleted_at timestamptz,
+  add column if not exists deleted_reason text;
+```
+
+Without it everything else still works; Delete then says the database needs this update.
 
 ## Test prototypes
 

@@ -129,8 +129,12 @@ async function init() {
     console.warn('Session lock unavailable:', claim.error.message);
   } else if (!claim.data || !claim.data.length) {
     const cur = await supabase.from('sessions').select('tester_id').eq('id', sessionId).single();
+    if (cur.data && cur.data.tester_id === '__ended__') {
+      fail('Session ended. Thanks for taking part!');
+      return;
+    }
     if (cur.data && cur.data.tester_id && cur.data.tester_id !== testerId) {
-      fail('Someone is already taking part in this session on another device. Ask your test organizer for a new link.');
+      fail('Someone is already taking part in this session on another device. If that was you, ask your test organizer to reset the connection, then open the link again.');
       return;
     }
   }
@@ -280,7 +284,12 @@ async function init() {
     .channel('session-ctl-' + sessionId)
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'sessions', filter: 'id=eq.' + sessionId }, function (payload) {
       if (payload.new && lockEnabled && payload.new.tester_id !== testerId) {
-        endParticipation();
+        // Realtime can deliver a change from just before this device took
+        // the session (e.g. the organizer reopening it), so check the
+        // session as it is now before ending.
+        supabase.from('sessions').select('tester_id').eq('id', sessionId).single().then(function (cur) {
+          if (!cur.error && cur.data && cur.data.tester_id !== testerId) endParticipation();
+        });
         return;
       }
       if (payload.new) {

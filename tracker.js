@@ -117,6 +117,8 @@
       basePath = locPath();
       screenBase = basePath + locHash();
       scrollDepthBucket = 0;
+      carouselBuckets = {};
+      pendingDepth = { v: 0, h: {} };
       nav(screenBase, typeof target === 'string' ? target : null);
     }
     updateScreen('load');
@@ -171,6 +173,8 @@
           if (candidate !== screenBase) {
             screenBase = candidate;
             scrollDepthBucket = 0;
+            carouselBuckets = {};
+            pendingDepth = { v: 0, h: {} };
             nav(screenBase);
           }
         }, 250);
@@ -216,20 +220,54 @@
       }
     }, true);
 
-    // Splits a long single page into separate heatmap "pages" once the
-    // tester has scrolled past roughly half a screen and stopped there.
-    // Top-level page only, not inner scroll containers.
+    // Splits a long page into separate heatmap "pages" once the tester has
+    // scrolled past roughly half a screen and stopped there. "The page" is
+    // the document itself or, in app-like prototypes that scroll an inner
+    // container instead (a full-height list), that container.
+    // A carousel (any other container that scrolls sideways) moved by about
+    // half its width makes a new screen too, so taps on the cards it
+    // brought into view land on a picture that shows them.
     var scrollSettleTimer = null;
-    function updateScrollDepth(scrollEl) {
+    var carouselBuckets = {}; // short id of the carousel -> bucket
+    function isMainScroller(el) {
+      if (el === rootEl()) return true;
       var vh = win.innerHeight || 1;
-      var bucket = Math.round(scrollEl.scrollTop / (vh / 2));
+      return el.clientHeight >= vh * 0.6 && el.scrollHeight > el.clientHeight + 4;
+    }
+    function shortId(str) {
+      var h = 5381;
+      for (var i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0;
+      return h.toString(36).slice(0, 5);
+    }
+    function depthSuffix() {
+      var out = scrollDepthBucket > 0 ? '~~scroll:' + scrollDepthBucket : '';
+      var moved = Object.keys(carouselBuckets).filter(function (k) { return carouselBuckets[k] > 0; }).sort();
+      if (moved.length) out += '~~carousel:' + moved.map(function (k) { return k + '-' + carouselBuckets[k]; }).join('.');
+      return out;
+    }
+    function updateScrollDepth(scrollEl) {
+      var changed = false;
+      if (isMainScroller(scrollEl) && scrollEl.scrollTop !== undefined) {
+        var vh = win.innerHeight || 1;
+        var b = Math.round(scrollEl.scrollTop / (vh / 2));
+        if (b !== pendingDepth.v) { pendingDepth.v = b; changed = true; }
+      }
+      if (scrollEl !== rootEl() && scrollEl.scrollWidth > scrollEl.clientWidth + 4) {
+        var key = shortId(cssPath(doc, scrollEl));
+        var hb = Math.round(scrollEl.scrollLeft / Math.max(1, scrollEl.clientWidth / 2));
+        if (pendingDepth.h[key] !== hb) { pendingDepth.h[key] = hb; changed = true; }
+      }
+      if (!changed) return;
       clearTimeout(scrollSettleTimer);
       scrollSettleTimer = setTimeout(function () {
-        if (bucket === scrollDepthBucket) return;
-        scrollDepthBucket = bucket;
-        nav(bucket > 0 ? screenBase + '~~scroll:' + bucket : screenBase);
+        var before = depthSuffix();
+        scrollDepthBucket = pendingDepth.v;
+        carouselBuckets = Object.assign({}, pendingDepth.h);
+        var after = depthSuffix();
+        if (after !== before) nav(screenBase + after);
       }, 400);
     }
+    var pendingDepth = { v: 0, h: {} };
 
     // 'scroll' doesn't bubble, but a capture-phase listener on the
     // document still sees it for ANY descendant, so this catches nested
@@ -247,7 +285,7 @@
       st.x = x; st.y = y; st.lastSentAt = Date.now();
       var isRoot = scrollEl === rootEl();
       emit({ type: 'scroll', screen_id: current, x: x, y: y, hit: null, target: isRoot ? '' : cssPath(doc, scrollEl) });
-      if (isRoot) updateScrollDepth(scrollEl);
+      updateScrollDepth(scrollEl);
     }
 
     function onScroll(scrollEl) {
