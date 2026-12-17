@@ -235,6 +235,7 @@ button.danger{background:#c62828; color:#fff;}
 .deleted-list summary{cursor:pointer; padding:4px 0;}
 .drow{display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 8px;}
 .drow .pname{color:var(--muted); font-weight:500;}
+.row-actions{display:flex; gap:12px; flex-shrink:0;}
 /* Upload a prototype */
 .drop-zone{border:2px dashed var(--border); border-radius:10px; padding:18px; text-align:center; display:flex; flex-direction:column; gap:6px; align-items:center; margin:4px 0 8px; font-size:0.88rem;}
 .drop-zone.over{border-color:var(--accent); background:var(--accent-soft);}

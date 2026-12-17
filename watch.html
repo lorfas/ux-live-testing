@@ -244,25 +244,118 @@ async function setPrototypeHidden(name, hide) {
   if (error) throw error;
   cachedProtoList = null;
 }
+// Deleting: Supabase only lets files under 24 hours old be deleted (policy
+// "uxlt prototypes delete fresh", see README), so a mistaken upload can go
+// but nobody can wipe a prototype that's been around. The dashboard also
+// refuses if any session used it, so no heatmap loses its pictures.
+const DELETE_WINDOW_MS = 24 * 60 * 60 * 1000;
+async function listUploadFiles(prefix) {
+  const out = [];
+  const { data, error } = await prototypeBucket().list(prefix, { limit: 1000 });
+  if (error) throw error;
+  for (const x of data || []) {
+    if (x.id) out.push({ path: prefix + '/' + x.name, created: Date.parse(x.created_at) || 0 });
+    else if (x.name) out.push.apply(out, await listUploadFiles(prefix + '/' + x.name));
+  }
+  return out;
+}
+async function prototypeUsed(name) {
+  prototypeBucket(); // makes sure storageClient exists
+  const sb = storageClient;
+  const base = likeExact(uploadSrc(name));
+  const checks = ['', '&%', '#%', '~%'].map(function (end) {
+    return sb.from('events').select('id').like('screen_id', '%' + base + end).limit(1);
+  }).concat(['', '&%'].map(function (end) {
+    return sb.from('sessions').select('id').like('src', '%' + base + end).limit(1);
+  }));
+  const res = await Promise.all(checks);
+  if (res.some(function (r) { return r.error; })) return true; // unsure: don't offer delete
+  return res.some(function (r) { return r.data && r.data.length; });
+}
+async function deletePrototype(name, wasHidden) {
+  const files = await listUploadFiles(name);
+  if (!files.length) return;
+  const { data, error } = await prototypeBucket().remove(files.map(function (f) { return f.path; }));
+  if (error) throw error;
+  // Supabase skips files it isn't allowed to delete without an error.
+  if (!data || data.length < files.length) throw new Error('not allowed');
+  if (wasHidden) await setPrototypeHidden(name, false); // so a new upload with this name isn't hidden
+  cachedProtoList = null;
+}
+function timeAgo(ms) {
+  const m = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (m < 60) return m <= 1 ? 'just now' : m + ' min ago';
+  const hrs = Math.round(m / 60);
+  if (hrs < 24) return hrs + ' h ago';
+  const days = Math.round(hrs / 24);
+  return days === 1 ? '1 day ago' : days + ' days ago';
+}
 function managePrototypesDialog(onChange) {
   const d = openDialog(
     '<h2>Uploaded prototypes</h2>' +
-    '<p>Hiding takes a prototype out of the dropdowns. Its files stay, so heatmaps of past sessions keep their pictures, and you can restore it here. To delete the files for good, use Supabase (Storage, bucket "prototypes").</p>' +
+    '<p>Hiding takes a prototype out of the dropdowns. Its files stay, so heatmaps of past sessions keep their pictures, and you can restore it here.</p>' +
+    '<p class="muted small">Delete removes the files for good. It\'s only offered in the first 24 hours after uploading, and only if no session has used the prototype. Older ones can be deleted in Supabase (Storage, bucket "prototypes").</p>' +
     '<div id="mpList"><p class="muted small">Loading&hellip;</p></div>' +
     '<div class="form-error" id="mpError" role="alert"></div>' +
     '<div class="dialog-actions"><button data-close>Done</button></div>');
   const box = d.el.querySelector('#mpList'), err = d.el.querySelector('#mpError');
+  let info = {};
   const row = function (x) {
-    return '<li class="drow"><span class="pmain"><span class="pname">' + escapeHtml(x.name) + '</span></span>' +
-      '<button class="link-btn" data-name="' + escapeHtml(x.name) + '" data-hide="' + (x.hidden ? '' : '1') + '">' + (x.hidden ? 'Restore' : 'Hide') + '</button></li>';
+    const i = info[x.name] || {};
+    return '<li class="drow"><span class="pmain"><span class="pname">' + escapeHtml(x.name) + '</span>' +
+      (i.created ? '<span class="pproto">uploaded ' + timeAgo(i.created) + '</span>' : '') + '</span>' +
+      '<span class="row-actions"><button class="link-btn" data-name="' + escapeHtml(x.name) + '" data-hide="' + (x.hidden ? '' : '1') + '">' + (x.hidden ? 'Restore' : 'Hide') + '</button>' +
+      (i.deletable ? '<button class="link-btn danger-ghost" data-del="' + escapeHtml(x.name) + '" data-washidden="' + (x.hidden ? '1' : '') + '">Delete</button>' : '') +
+      '</span></li>';
   };
+  async function loadInfo(list) {
+    const out = {};
+    await Promise.all(list.map(async function (x) {
+      try {
+        const files = await listUploadFiles(x.name);
+        const created = files.reduce(function (a, f) { return f.created && (!a || f.created < a) ? f.created : a; }, 0);
+        const fresh = created && Date.now() - created < DELETE_WINDOW_MS;
+        out[x.name] = { created: created, deletable: !!fresh && !(await prototypeUsed(x.name)) };
+      } catch (e) { out[x.name] = {}; }
+    }));
+    return out;
+  }
   async function render() {
     const list = await listUploadedPrototypes();
+    info = await loadInfo(list);
     const shown = list.filter(function (x) { return !x.hidden; }), hidden = list.filter(function (x) { return x.hidden; });
     box.innerHTML = (shown.length ? '<ul class="plist">' + shown.map(row).join('') + '</ul>' : '<p class="muted small">No uploaded prototypes in the dropdowns.</p>') +
       (hidden.length ? '<details class="deleted-list"><summary>Hidden (' + hidden.length + ')</summary><ul class="plist">' + hidden.map(row).join('') + '</ul></details>' : '');
   }
   box.addEventListener('click', async function (e) {
+    const del = e.target.closest('button[data-del]');
+    if (del) {
+      const name = del.getAttribute('data-del'), wasHidden = !!del.getAttribute('data-washidden');
+      const c = openDialog(
+        '<h2>Delete "' + escapeHtml(name) + '" for good?</h2>' +
+        '<p>Its files are removed from storage. This can\'t be undone.</p>' +
+        '<div class="form-error" id="dpError" role="alert"></div>' +
+        '<div class="dialog-actions"><button class="ghost" data-close>Cancel</button><button class="danger" id="dpGo">Delete</button></div>');
+      c.el.querySelector('#dpGo').addEventListener('click', async function () {
+        const go = this;
+        go.disabled = true;
+        try {
+          if (await prototypeUsed(name)) throw new Error('used');
+          await deletePrototype(name, wasHidden);
+          c.close();
+          toast('Deleted: ' + name);
+          await render();
+          if (onChange) onChange();
+        } catch (ex) {
+          console.warn(ex);
+          c.el.querySelector('#dpError').textContent = ex && ex.message === 'used'
+            ? 'A session has used this prototype, so it can only be hidden.'
+            : 'Could not delete it. Only uploads under 24 hours old can be deleted. Some files may already be gone; try again or use Supabase.';
+          go.disabled = false;
+        }
+      });
+      return;
+    }
     const b = e.target.closest('button[data-name]');
     if (!b) return;
     b.disabled = true; err.textContent = '';
@@ -705,7 +798,7 @@ function prototypeOptions(list, current) {
     (uploaded.length ? '<optgroup label="Uploaded">' + uploaded.map(opt).join('') + '</optgroup>' : '') +
     (current && !known ? '<option value="' + escapeHtml(current) + '" selected>' + escapeHtml(prototypeName(current)) + '</option>' : '') +
     '<option value="__upload__">&#x2912; Upload a prototype&hellip;</option>' +
-    '<option value="__manage__">Hide or restore uploads&hellip;</option>' +
+    '<option value="__manage__">Manage uploads&hellip;</option>' +
     '<option value="__custom__">Other path or URL&hellip;</option>';
 }
 

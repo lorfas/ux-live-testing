@@ -4,7 +4,9 @@ follow html prototypes with live heatmaps
 ## Prototypes
 
 - **Upload from the dashboard (easiest):** in any prototype dropdown choose **⤒ Upload a prototype…**, give it a name and drop the prototype's `.html` file, or its folder (with `index.html` and its images, styles and scripts). It's listed under "Uploaded" straight away, for everyone, and works like a prototype in this repo (live mirror, full heatmap screenshots, no tracker line needed). Links between its pages work; a page that changes address from its own JavaScript doesn't.
-  Uploaded prototypes are public, like the rest of the tool, so nothing confidential. They can't be replaced or deleted from the dashboard (so nobody can break someone else's): upload a new version under a new name. To take one out of the dropdowns, choose **Hide or restore uploads…** in the dropdown: its files stay, so past heatmaps keep their pictures, and it can be restored from the Hidden list there (the choice is saved as small marker files in the bucket's `.hidden/` folder; newest one per prototype wins). To delete the files for good: Supabase → Storage → `prototypes`. Files are stored in Supabase Storage (bucket `prototypes`, one folder per prototype) and shown by `upload.html?p=<name>`; see "One-time setup for uploads" below.
+  Uploaded prototypes are public, like the rest of the tool, so nothing confidential. They can't be replaced (so nobody can break someone else's): upload a new version under a new name. In the dropdown, **Manage uploads…** lists them:
+  - **Hide** takes one out of the dropdowns. Its files stay, so past heatmaps keep their pictures, and it can be restored from the Hidden list there. Saved as small marker files in the bucket's `.hidden/` folder; the newest one per prototype wins.
+  - **Delete** removes the files for good, for mistakes. Only offered in the first 24 hours after uploading and only if no session used the prototype (Supabase itself enforces the 24 hours; the dashboard checks the sessions). Older ones: Supabase → Storage → `prototypes`. Files are stored in Supabase Storage (bucket `prototypes`, one folder per prototype) and shown by `upload.html?p=<name>`; see "One-time setup for uploads" below.
 - **In this repo:** put each one in its own folder under `prototypes/` and enter its path on the dashboard, e.g. `prototypes/demo/index.html` (upper and lower case matter). No changes to the prototype are needed.
 - **Hosted anywhere else** (another GitHub Pages repo, Netlify, ...): paste its full `https://` URL on the dashboard, and add this line to **every page** of the prototype, before `</body>`:
 
@@ -86,7 +88,7 @@ Without it everything else still works; Delete then says the database needs this
 
 ### One-time setup for uploads
 
-Run this once in Supabase → SQL Editor. It creates a public bucket (25 MB per file) that the dashboard can add files to and list, but not overwrite or delete:
+Run this once in Supabase → SQL Editor. It creates a public bucket (25 MB per file) that the dashboard can add files to and list, but not overwrite, and delete only in the first 24 hours after upload:
 
 ```sql
 insert into storage.buckets (id, name, public, file_size_limit)
@@ -94,6 +96,8 @@ values ('prototypes', 'prototypes', true, 26214400)
 on conflict (id) do nothing;
 create policy "uxlt prototypes read" on storage.objects for select to anon, authenticated using (bucket_id = 'prototypes');
 create policy "uxlt prototypes upload" on storage.objects for insert to anon, authenticated with check (bucket_id = 'prototypes');
+create policy "uxlt prototypes delete fresh" on storage.objects for delete to anon, authenticated
+using (bucket_id = 'prototypes' and created_at > now() - interval '24 hours' and name not like '.hidden/%');
 ```
 
 Uploaded prototypes are downloaded from Supabase, so they count toward its free plan's 5 GB of traffic a month: every heatmap thumbnail loads the whole prototype, so keep them light (compress big images).
