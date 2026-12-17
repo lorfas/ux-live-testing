@@ -194,7 +194,7 @@ function fromRow(r) {
 async function listPrototypes() {
   if (cachedProtoList) return cachedProtoList;
   const [repo, uploads] = await Promise.all([listRepoPrototypes(), listUploadedPrototypes()]);
-  cachedProtoList = repo.concat(uploads);
+  cachedProtoList = repo.concat(uploads.filter(function (x) { return !x.hidden; }));
   return cachedProtoList;
 }
 // Prototypes uploaded from the dashboard (Supabase Storage, bucket
@@ -204,14 +204,77 @@ function prototypeBucket() {
   if (!storageClient) storageClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
   return storageClient.storage.from('prototypes');
 }
+// Every uploaded prototype, hidden ones included (flag "hidden").
 async function listUploadedPrototypes() {
   try {
-    const { data, error } = await prototypeBucket().list('', { limit: 1000, sortBy: { column: 'name', order: 'asc' } });
-    if (error || !data) return [];
+    const [res, hidden] = await Promise.all([
+      prototypeBucket().list('', { limit: 1000, sortBy: { column: 'name', order: 'asc' } }),
+      hiddenPrototypes()
+    ]);
+    const data = res.data;
+    if (res.error || !data) return [];
     // Folders come back without an id; files at the top level are ignored.
     return data.filter(function (x) { return !x.id && x.name && x.name.charAt(0) !== '.'; })
-      .map(function (x) { return { name: x.name, path: uploadSrc(x.name), uploaded: true }; });
+      .map(function (x) { return { name: x.name, path: uploadSrc(x.name), uploaded: true, hidden: hidden.has(x.name) }; });
   } catch (e) { return []; }
+}
+// Hiding: the bucket takes new files but no deletes, so hiding and restoring
+// each add a small marker file to ".hidden/" (<time>_<hide|show>_<name in
+// hex>.txt). The newest marker for a name wins. Files stay where they are, so
+// old heatmaps keep their pictures.
+const HIDDEN_DIR = '.hidden';
+function toHex(s) { return Array.from(new TextEncoder().encode(s)).map(function (b) { return b.toString(16).padStart(2, '0'); }).join(''); }
+function fromHex(h) { try { return new TextDecoder().decode(new Uint8Array(h.match(/../g).map(function (x) { return parseInt(x, 16); }))); } catch (e) { return ''; } }
+async function hiddenPrototypes() {
+  const out = new Set();
+  try {
+    const { data } = await prototypeBucket().list(HIDDEN_DIR, { limit: 10000, sortBy: { column: 'name', order: 'asc' } });
+    (data || []).forEach(function (f) {
+      const m = /^(\d+)_(hide|show)_([0-9a-f]+)\.txt$/.exec(f.name || '');
+      if (!m) return;
+      const name = fromHex(m[3]);
+      if (m[2] === 'hide') out.add(name); else out.delete(name);
+    });
+  } catch (e) {}
+  return out;
+}
+async function setPrototypeHidden(name, hide) {
+  const file = HIDDEN_DIR + '/' + String(Date.now()).padStart(15, '0') + '_' + (hide ? 'hide' : 'show') + '_' + toHex(name) + '.txt';
+  const { error } = await prototypeBucket().upload(file, new Blob([name], { type: 'text/plain' }), { contentType: 'text/plain', upsert: false });
+  if (error) throw error;
+  cachedProtoList = null;
+}
+function managePrototypesDialog(onChange) {
+  const d = openDialog(
+    '<h2>Uploaded prototypes</h2>' +
+    '<p>Hiding takes a prototype out of the dropdowns. Its files stay, so heatmaps of past sessions keep their pictures, and you can restore it here. To delete the files for good, use Supabase (Storage, bucket "prototypes").</p>' +
+    '<div id="mpList"><p class="muted small">Loading&hellip;</p></div>' +
+    '<div class="form-error" id="mpError" role="alert"></div>' +
+    '<div class="dialog-actions"><button data-close>Done</button></div>');
+  const box = d.el.querySelector('#mpList'), err = d.el.querySelector('#mpError');
+  const row = function (x) {
+    return '<li class="drow"><span class="pmain"><span class="pname">' + escapeHtml(x.name) + '</span></span>' +
+      '<button class="link-btn" data-name="' + escapeHtml(x.name) + '" data-hide="' + (x.hidden ? '' : '1') + '">' + (x.hidden ? 'Restore' : 'Hide') + '</button></li>';
+  };
+  async function render() {
+    const list = await listUploadedPrototypes();
+    const shown = list.filter(function (x) { return !x.hidden; }), hidden = list.filter(function (x) { return x.hidden; });
+    box.innerHTML = (shown.length ? '<ul class="plist">' + shown.map(row).join('') + '</ul>' : '<p class="muted small">No uploaded prototypes in the dropdowns.</p>') +
+      (hidden.length ? '<details class="deleted-list"><summary>Hidden (' + hidden.length + ')</summary><ul class="plist">' + hidden.map(row).join('') + '</ul></details>' : '');
+  }
+  box.addEventListener('click', async function (e) {
+    const b = e.target.closest('button[data-name]');
+    if (!b) return;
+    b.disabled = true; err.textContent = '';
+    const name = b.getAttribute('data-name'), hide = !!b.getAttribute('data-hide');
+    try {
+      await setPrototypeHidden(name, hide);
+      toast((hide ? 'Hidden: ' : 'Restored: ') + name);
+      await render();
+      if (onChange) onChange();
+    } catch (ex) { console.warn(ex); err.textContent = 'Could not save that. Try again.'; b.disabled = false; }
+  });
+  render();
 }
 async function listRepoPrototypes() {
   let list = [];
@@ -642,6 +705,7 @@ function prototypeOptions(list, current) {
     (uploaded.length ? '<optgroup label="Uploaded">' + uploaded.map(opt).join('') + '</optgroup>' : '') +
     (current && !known ? '<option value="' + escapeHtml(current) + '" selected>' + escapeHtml(prototypeName(current)) + '</option>' : '') +
     '<option value="__upload__">&#x2912; Upload a prototype&hellip;</option>' +
+    '<option value="__manage__">Hide or restore uploads&hellip;</option>' +
     '<option value="__custom__">Other path or URL&hellip;</option>';
 }
 
@@ -803,6 +867,18 @@ async function newProjectForm(container, supabase, onCancel) {
         const list = await listPrototypes();
         sel.innerHTML = prototypeOptions(list, src);
         sel.value = src; lastPick = src; sync();
+      });
+      return;
+    }
+    if (sel.value === '__manage__') {
+      sel.value = lastPick;
+      managePrototypesDialog(async function () {
+        const list = await listPrototypes();
+        // A prototype that was just hidden can't stay picked for a new project.
+        const still = lastPick === '__custom__' || list.some(function (x) { return x.path === lastPick; });
+        sel.innerHTML = prototypeOptions(list, still ? lastPick : '');
+        if (still) sel.value = lastPick; else if (!list.length) sel.value = '__custom__';
+        lastPick = sel.value; sync();
       });
       return;
     }
@@ -1227,7 +1303,7 @@ async function switchPrototype(supabase, newSrc) {
 }
 
 async function render(supabase) {
-  const protoList = await listPrototypes();
+  let protoList = await listPrototypes();
   closeReview();
   document.body.classList.add('shell');
 
@@ -1448,6 +1524,14 @@ async function render(supabase) {
     if (srcSelect.value === '__upload__') {
       srcSelect.value = protoSrc || '';
       uploadPrototypeDialog(function (src) { switchPrototype(supabase, src); });
+      return;
+    }
+    if (srcSelect.value === '__manage__') {
+      srcSelect.value = protoSrc || '';
+      managePrototypesDialog(async function () {
+        protoList = await listPrototypes();
+        srcSelect.innerHTML = prototypeOptions(protoList, protoSrc || '');
+      });
       return;
     }
     if (srcSelect.value !== '__custom__') { switchPrototype(supabase, srcSelect.value); return; }
