@@ -166,6 +166,8 @@ body.shell #app{display:flex; flex-direction:column; height:100vh; max-width:non
 .mirror-col{flex:0 0 auto; width:clamp(300px, 34vw, 520px); display:flex; align-items:center; justify-content:center; padding:12px; background:var(--code-bg); border-right:1px solid var(--border); min-height:0;}
 .mirror-box{position:relative; flex-shrink:0;}
 .mirror-box .frame-wrap{transform-origin:top left; position:absolute; top:0; left:0; border-radius:14px; overflow:hidden;}
+/* The mirror only shows what the participant does: no clicking or scrolling it. */
+#mirrorFrame{pointer-events:none;}
 
 .heat-col{flex:1; min-width:0; overflow-y:auto; padding:16px 18px; position:relative;}
 .heat-col .stats-row{margin-top:0;}

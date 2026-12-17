@@ -602,14 +602,17 @@ function safeFileName(s) {
   return String(s || '').replace(/[\/\\:*?"<>|#~]+/g, '-').replace(/\s+/g, ' ').trim().replace(/^[.-]+|[.-]+$/g, '').slice(0, 80);
 }
 function csvRows(meta, events, header) {
-  const rows = header ? [['session', 'project', 'participant', 'session_name', 'prototype', 'type', 'screen', 'screen_id', 'x', 'y', 'hit', 'target', 'element', 't', 'time']] : [];
+  const rows = header ? [['session', 'project', 'participant', 'session_name', 'prototype', 'type', 'screen', 'screen_id', 'x', 'y', 'hit', 'target', 'element', 't', 'time', 'date', 'local_time']] : [];
   events.forEach(function (e) {
     rows.push([meta.id, meta.project || '', meta.participant || '', meta.label || '', e.screenId ? screenPrototype(e.screenId).name : '', e.type,
       e.screenId ? describeScreen(e.screenId) : '', e.screenId, e.x, e.y, e.hit, e.target,
-      e.sel ? String(e.sel).split('@')[0] : '', e.t, e.t ? new Date(e.t).toISOString() : '']);
+      e.sel ? String(e.sel).split('@')[0] : '', e.t, e.t ? new Date(e.t).toISOString() : '', e.t ? localDate(e.t) : '', e.t ? localClock(e.t) : '']);
   });
   return rows;
 }
+function pad2(n) { return String(n).padStart(2, '0'); }
+function localDate(t) { const d = new Date(t); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+function localClock(t) { const d = new Date(t); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
 function csvText(rows) {
   return rows.map(function (r) {
     return r.map(function (v) {
@@ -1059,7 +1062,8 @@ async function renderSidebar(supabase) {
   const list = error ? '<p class="muted">Could not load sessions.</p>' : !rows.length ? '<p class="muted">No sessions yet.</p>' :
     '<ul class="plist">' + rows.map(function (r) {
       const here = r.id === sessionId;
-      const when = new Date(r.created_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+      const st = sessionStart(r).at;
+      const when = st.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ', ' + fmtTime(st);
       const meta = here ? (sessionEnded() ? 'ended' : participantJoined() ? 'live' : 'this session') : (count(r, 'taps') + ' taps · ' + when);
       return '<li><button class="prow' + (here ? ' current' : '') + '" data-id="' + escapeHtml(r.id) + '">' +
         '<span class="pmain"><span class="pname">' + escapeHtml(displayName(r)) + '</span>' +
@@ -1296,7 +1300,17 @@ function statsHtml(events) {
   const ts = events.map(function (e) { return e.t; }).filter(Boolean);
   const dur = ts.length ? Math.round((Math.max.apply(null, ts) - Math.min.apply(null, ts)) / 1000) : 0;
   const miss = taps.length ? Math.round(100 * (taps.length - hits.length) / taps.length) : 0;
-  return '<div class="stat"><b>' + taps.length + '</b>Taps</div><div class="stat"><b>' + miss + '%</b>Miss rate</div><div class="stat"><b>' + fmtDuration(dur) + '</b>Length</div>';
+  const start = ts.length ? new Date(Math.min.apply(null, ts)) : null;
+  return '<div class="stat"><b>' + taps.length + '</b>Taps</div><div class="stat"><b>' + miss + '%</b>Miss rate</div><div class="stat"><b>' + fmtDuration(dur) + '</b>Length</div>' +
+    (start ? '<div class="stat" title="When the participant started"><b>' + escapeHtml(fmtTime(start)) + '</b>' + escapeHtml(fmtDate(start)) + '</div>' : '');
+}
+function fmtDate(d) { return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }); }
+function fmtTime(d) { return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); }
+// When a participant started: their first page load, or (nothing yet) when
+// the session was created.
+function sessionStart(r) {
+  const t = (r.navs || []).map(function (n) { return n.t; }).filter(Boolean);
+  return t.length ? { at: new Date(Math.min.apply(null, t)), started: true } : { at: new Date(r.created_at), started: false };
 }
 function openReview(supabase, id) {
   const r = historyRows[id];
@@ -1305,7 +1319,8 @@ function openReview(supabase, id) {
   const token = reviewToken;
   const panel = document.getElementById('reviewPanel');
   panel.hidden = false;
-  const when = new Date(r.created_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const st = sessionStart(r);
+  const when = (st.started ? 'Started ' : 'Created ') + st.at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   panel.innerHTML =
     '<div class="review-head">' +
       '<div><div class="review-title">' + escapeHtml(displayName(r)) + '</div>' +
@@ -1448,7 +1463,7 @@ async function render(supabase) {
     '<div class="main">' +
       '<aside class="sidebar" id="sidebar"></aside>' +
       '<section class="mirror-col">' +
-        '<div class="mirror-box" id="mirrorBox"><div class="frame-wrap" id="mirrorWrap"><iframe id="mirrorFrame" title="Live mirror of the participant\'s screen"></iframe>' +
+        '<div class="mirror-box" id="mirrorBox"><div class="frame-wrap" id="mirrorWrap"><iframe id="mirrorFrame" tabindex="-1" title="Live mirror of the participant\'s screen"></iframe>' +
           '<div class="waiting" id="waitingMsg">Waiting for the participant to open the link&hellip;</div>' +
         '</div></div>' +
         '<span class="status-dot" id="statusDot" hidden></span>' +
@@ -1701,6 +1716,14 @@ async function render(supabase) {
 
   mirrorFrame.addEventListener('load', function () {
     mirrorReady = true;
+    // View only: hide the page's scrollbars so it doesn't look scrollable
+    // (clicks and scrolling are already blocked in CSS).
+    const mw = sameOriginWin(mirrorFrame);
+    if (mw) try {
+      const st = mw.document.createElement('style');
+      st.textContent = 'html,body,*{scrollbar-width:none!important}::-webkit-scrollbar{display:none!important}';
+      (mw.document.head || mw.document.documentElement).appendChild(st);
+    } catch (e) {}
     const queue = pendingReplays;
     pendingReplays = [];
     queue.forEach(function (pt) {
@@ -2138,17 +2161,8 @@ async function render(supabase) {
   }
 
   function redrawStats() {
+    document.getElementById('statsRow').innerHTML = statsHtml(allEvents);
     const taps = allEvents.filter(function (e) { return e.type === 'tap'; });
-    const hits = taps.filter(function (e) { return e.hit; });
-    const first = allEvents.length ? Math.min.apply(null, allEvents.map(function (e) { return e.t; })) : null;
-    const last = allEvents.length ? Math.max.apply(null, allEvents.map(function (e) { return e.t; })) : null;
-    const durationSec = (first && last) ? Math.round((last - first) / 1000) : 0;
-    const missRate = taps.length ? Math.round(100 * (taps.length - hits.length) / taps.length) : 0;
-
-    document.getElementById('statsRow').innerHTML =
-      '<div class="stat"><b>' + taps.length + '</b>Taps</div>' +
-      '<div class="stat"><b>' + missRate + '%</b>Miss rate</div>' +
-      '<div class="stat"><b>' + fmtDuration(durationSec) + '</b>Length</div>';
 
     const insight = document.getElementById('insight');
     const byScreen = {};
